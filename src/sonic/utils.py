@@ -77,6 +77,24 @@ def _take_feature_columns(matrix, columns):
     return matrix[:, unique][:, order]
 
 
+def _require_integer(value, name, minimum=1):
+    """Check the lower limit and return a Python integer. Reject Boolean values."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer >= {minimum}.")
+    if value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}.")
+    return int(value)
+
+
+def _as_label_vector(values, name):
+    """Return a one-dimensional array of labels. Reject missing labels."""
+    # Inferring a common dtype for a sequence can turn both 1 and NaN into strings.
+    values = np.asarray(values, dtype=None if hasattr(values, "dtype") else object)
+    if values.ndim != 1 or pd.isna(values).any():
+        raise ValueError(f"{name} must be a one-dimensional array without missing labels.")
+    return values
+
+
 def _require_finite(values, name: str = "Data") -> None:
     """Reject invalid observations without a full-size validation workspace."""
     if sp.issparse(values):

@@ -1230,7 +1230,7 @@ def spatial_q_test(  # noqa: C901
     # Lazy imports — avoid circular dependency with the FFT / NUFFT modules.
     from sonic.kernels.fft import FFTKernel, _q_test_fft
     from sonic.kernels.nufft import NUFFTKernel, _q_test_nufft
-    from sonic.kernels.spherical import SphericalKernel
+    from sonic.kernels.spherical import SphericalKernel, _binary_columns
 
     is_spherical = isinstance(kernel, SphericalKernel)
     if is_spherical and (null_params is not None or is_standardized):
@@ -1239,6 +1239,8 @@ def spatial_q_test(  # noqa: C901
     is_fft = isinstance(kernel, FFTKernel)
     is_nufft = isinstance(kernel, NUFFTKernel)
     _require_finite(Xn, "Q-test observations")
+    if is_spherical:
+        Xn = _binary_columns(Xn, kernel.n)
     # Prepare the null once for every backend before splitting features.
     # Score-only calls never estimate traces or fit a distribution.
     if return_pval and not is_spherical:
@@ -1589,7 +1591,7 @@ def spatial_r_test(  # noqa: C901
     # Lazy imports — avoid circular dependency with the FFT / NUFFT modules.
     from sonic.kernels.fft import FFTKernel, _r_test_fft
     from sonic.kernels.nufft import NUFFTKernel, _r_test_nufft
-    from sonic.kernels.spherical import SphericalKernel
+    from sonic.kernels.spherical import SphericalKernel, _binary_columns
 
     is_spherical = isinstance(kernel, SphericalKernel)
     if is_spherical and (null_params is not None or is_standardized):
@@ -1599,6 +1601,9 @@ def spatial_r_test(  # noqa: C901
     is_nufft = isinstance(kernel, NUFFTKernel)
     _require_finite(Xn, "R-test X observations")
     _require_finite(Yn, "R-test Y observations")
+    if is_spherical:
+        Xn = _binary_columns(Xn, kernel.n)
+        Yn = _binary_columns(Yn, kernel.n)
 
     # Resolve var_R once (cached across chunks).
     if return_pval and not is_spherical and (null_params is None or "var_R" not in null_params):

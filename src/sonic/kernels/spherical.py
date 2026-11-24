@@ -106,13 +106,17 @@ class DegenerateSupport(ValueError):
 
 
 def _binary_columns(data, n):
+    """Prepare a molecule-by-label matrix for feature slicing before dispatch."""
     if not sparse.issparse(data):
         data = np.asarray(data)
     if data.ndim == 1:
         data = data.reshape(-1, 1)
     if data.ndim != 2 or data.shape[0] != n:
         raise ValueError("Binary labels must have shape (molecules,) or (molecules, features)")
-    return data.tocsc() if sparse.issparse(data) else data
+    # Keep CSR inputs in their original format until the feature chunk is selected.
+    if sparse.issparse(data) and data.format not in {"csr", "csc"}:
+        return data.tocsc()
+    return data
 
 
 def _binary_mask(data, j):
@@ -243,7 +247,8 @@ class SphericalKernel(Kernel):
         # SphericalKernel is low-rank by design, K = UU^T.
         # The factor U has sum(dims) columns per evaluated frequency.
         dims = (1, 2, 2) if self.dimension == 2 else (1, 3, 5)
-        width = self.quadrature_order * sum(dims)
+        dims = np.where(weights > 0, dims, 0)
+        width = self.quadrature_order * int(dims.sum())
         self._check_workspace("Radial quadrature workspace", 128 * width)
         self._check_workspace("Feature matrix", 8 * self.n * width, divisor=2)
         edges = self.quadrature_order * np.r_[0, np.cumsum(dims)]
@@ -289,11 +294,14 @@ class SphericalKernel(Kernel):
         k = t / self.params["bandwidth"]
         # Common factors in the shell measure cancel in per-degree trace scaling.
         weight = np.sqrt(weights * t ** (self.dimension - 1) * np.exp(-t * t / 2))
+        max_order = int(np.flatnonzero(dims)[-1])
         for block in self._blocks():
             offsets = points[block] - self.origin
             for degree, basis, _ in iter_basis_orders(
-                offsets, k / (2 * np.pi), max_order=2, nonnegative_only=True
+                offsets, k / (2 * np.pi), max_order=max_order, nonnegative_only=True
             ):
+                if dims[degree] == 0:
+                    continue
                 real = self._factor[block, self.order_slices[degree]].reshape(
                     len(offsets), len(k), dims[degree]
                 )
@@ -524,10 +532,12 @@ class SphericalKernel(Kernel):
         """
         from sonic.spherical._calibration import CONCENTRATED_SITES_WARNING, FixedCountSum
 
-        x = _binary_columns(x, self.n)
-        y = None if y is None else _binary_columns(y, self.n)
         if y is not None and x.shape != y.shape:
             raise ValueError("Spherical R requires paired columns of the same shape")
+        if sparse.issparse(x):
+            x = x.tocsc()
+        if sparse.issparse(y):
+            y = y.tocsc()
         scores = np.full(x.shape[1], np.nan)
         pvals = np.full_like(scores, np.nan)
         warn_concentrated_sites = False

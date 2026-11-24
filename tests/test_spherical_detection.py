@@ -113,6 +113,75 @@ class TestSphericalKernel:
             spatial_r_test(a, b, k)
         )
 
+    @pytest.mark.parametrize("as_sparse", [sparse.coo_matrix, sparse.dia_matrix])
+    def test_sparse_label_matrices_support_automatic_chunking(self, as_sparse):
+        rng = np.random.default_rng(913)
+        kernel = SphericalKernel(rng.normal(size=(48, 2)), origin=(0, 0), bandwidth=1.5)
+        labels = rng.integers(3, size=(48, 33))
+        x, y = labels == 1, labels == 2
+        np.testing.assert_allclose(
+            spatial_q_test(as_sparse(x), kernel), spatial_q_test(x, kernel, chunk_size=-1)
+        )
+        np.testing.assert_allclose(
+            spatial_r_test(as_sparse(x), as_sparse(y), kernel),
+            spatial_r_test(x, y, kernel, chunk_size=-1),
+        )
+
+    @pytest.mark.parametrize("as_csr", [sparse.csr_matrix, sparse.csr_array])
+    def test_csr_conversion_is_limited_to_one_feature_chunk(self, as_csr, monkeypatch):
+        rng = np.random.default_rng(408)
+        kernel = SphericalKernel(rng.normal(size=(40, 2)), origin=(0, 0), bandwidth=1.5)
+        labels = rng.integers(3, size=(40, 11))
+        x, y = labels == 1, labels == 2
+        chunk_size = 4
+        to_csc = as_csr.tocsc
+
+        def convert_chunk(matrix, *args, **kwargs):
+            assert matrix.shape[1] <= chunk_size
+            return to_csc(matrix, *args, **kwargs)
+
+        monkeypatch.setattr(as_csr, "tocsc", convert_chunk)
+        np.testing.assert_allclose(
+            spatial_q_test(as_csr(x), kernel, chunk_size=chunk_size), spatial_q_test(x, kernel)
+        )
+        np.testing.assert_allclose(
+            spatial_r_test(as_csr(x), as_csr(y), kernel, chunk_size=chunk_size),
+            spatial_r_test(x, y, kernel),
+        )
+
+    def test_large_radial_only_kernel_fits_default_budget(self):
+        n, q = 20_000, 32
+        x = np.random.default_rng(102).normal(size=(n, 3))
+        kernel = SphericalKernel(
+            x, origin=(0, 0, 0), bandwidth=1.5, quadrature_order=q, order_weights=(1, 0, 0)
+        )
+        assert kernel._factor.shape == (n, q)
+        assert kernel.active_orders == (0,)
+        # Independent radial reference. Row normalization cancels the degree's common scale.
+        nodes, weights = roots_legendre(q)
+        t = 4 * (nodes + 1)
+        radial = spherical_jn(0, np.outer(np.linalg.norm(x, axis=1) / 1.5, t))
+        radial *= np.sqrt(weights * t**2 * np.exp(-0.5 * t**2))
+        radial /= np.linalg.norm(radial, axis=1, keepdims=True)
+        radial -= radial.mean(axis=0)
+        a = 100
+        expected = np.sum(radial[:a].sum(axis=0) ** 2) / np.sum(radial**2)
+        expected *= n * (n - 1) / (a * (n - a))
+        assert spatial_q_test(np.arange(n) < a, kernel, return_pval=False) == pytest.approx(
+            expected
+        )
+        parts = kernel._components(a, kernel._factor[:a].sum(axis=0))
+        np.testing.assert_allclose(parts, [expected, 0, 0], atol=1e-10)
+
+    def test_kernel_with_middle_degree_disabled(self):
+        x = np.random.default_rng(225).normal(size=(25, 3))
+        weights = (0.6, 0, 0.4)
+        kernel = SphericalKernel(x, origin=(0, 0, 0), bandwidth=1.5, order_weights=weights)
+        assert kernel._factor.shape[1] == 6 * kernel.quadrature_order
+        np.testing.assert_allclose(
+            kernel.Kx(np.eye(len(x))), dense(x, 1.5, kernel.quadrature_order, weights), atol=2e-12
+        )
+
     def test_gram_budget_checked_only_when_needed(self):
         x = np.random.default_rng(89).normal(size=(24, 3))
         labels = np.arange(len(x)) < 6
@@ -170,6 +239,16 @@ class TestDetectorSpherical:
         detector = DetectorSpherical(bandwidth=1.5).setup_data(None)
         with pytest.raises(ValueError, match=message):
             detector.compute_rstat(pairs=pairs)
+
+    def test_explanation_maps_report_unimplemented_after_setup(self):
+        coords = np.arange(12).reshape(6, 2)
+        detector = DetectorSpherical().setup_data(make_slide([(coords, ["A", "B"] * 3, "T")]))
+        for explain, features in [
+            (detector.explain_qstat, ("A",)),
+            (detector.explain_rstat, ("A", "B")),
+        ]:
+            with pytest.raises(NotImplementedError, match="DetectorSpherical.*explanation maps"):
+                explain(*features)
 
     def test_data_api_aggregation_and_low_level_agreement(self, tmp_path):
         rng = np.random.default_rng(554)
@@ -460,7 +539,7 @@ class TestFixedCountCalibration:
         k = SphericalKernel(x[:2], origin=np.zeros(d), bandwidth=1.5)
         assert spatial_q_test(np.array([0, 1]), k) == pytest.approx((1.0, 1.0))
 
-    def test_dominant_singleton_keeps_discrete_mixture(self):
+    def test_concentration_status_takes_priority_over_dominant_singleton(self):
         rng = np.random.default_rng(422)
         x = 1 + rng.normal(0, 0.002, (80, 2))
         x[0, 0] += 16
@@ -473,7 +552,8 @@ class TestFixedCountCalibration:
             row = det.compute_qstat(["A"], groupby="type").iloc[0]
         assert (
             row.status == "high_variance_share_from_concentrated_cells"
-            and row.calibration == "discrete_mixture"
+            and row.dominant_singleton
+            and row.calibration == "analytical"
             and np.isfinite(row.P_value)
         )
 
@@ -492,15 +572,8 @@ class TestFixedCountCalibration:
         assert 0.03 < rates[0] < 0.07 and rates[1] > rates[0] + 0.025
 
     @pytest.mark.parametrize("test", [0, 1])
-    @pytest.mark.parametrize(
-        "pattern,method",
-        [
-            ("ordinary", "analytical"),
-            ("singleton", "discrete_mixture"),
-            ("tie", "discrete_mixture"),
-        ],
-    )
-    def test_fixed_count_merge_matches_ordered_cells(self, test, pattern, method):
+    @pytest.mark.parametrize("pattern", ["ordinary", "singleton", "tie"])
+    def test_fixed_count_merge_matches_ordered_cells(self, test, pattern):
         from sonic.spherical._calibration import FixedCountSum
 
         rng = np.random.default_rng(438)
@@ -531,7 +604,7 @@ class TestFixedCountCalibration:
             return summary
 
         expected = batch(range(3)).result()
-        assert expected["calibration"] == method
+        assert expected["calibration"] == "analytical"
         assert expected["max_variance_cell_id"] == (0 if pattern == "ordinary" else 1)
         for split in range(4):
             first, second = batch(range(split)), batch(range(split, 3))
@@ -577,40 +650,60 @@ class TestFixedCountCalibration:
             first.merge(batch(order[split:]))
             pd.testing.assert_series_equal(pd.Series(first.result()), pd.Series(row))
 
-    @pytest.mark.parametrize("test", [0, 1])
-    def test_singleton_mixture_keeps_small_background_after_merge(self, test):
-        from sonic.spherical._calibration import FixedCountSum, rejection_tail
+    @pytest.mark.parametrize("m, cutoff", [(2, 2 / 3), (3, 0.5), (6, 2 / 7), (7, 0.25), (12, 0.25)])
+    def test_variance_share_cutoff(self, m, cutoff):
+        from sonic.spherical._calibration import _large_variance_share
+
+        assert not _large_variance_share(cutoff, m)
+        assert not _large_variance_share(np.nextafter(cutoff, 1), m)
+        assert _large_variance_share(cutoff + 1e-8, m)
+
+    def test_grouped_singleton_uses_analytical_tail_and_size_aware_flag(self):
+        from sonic.spherical._calibration import cell_model, signed_tail
 
         n = 64
-        angle = np.arange(n) * (2 * np.pi / n)
-        cells = []
-        for perturbation in (1e-3, 1e-6):
-            x = np.column_stack([np.cos(angle), np.sin(angle)])
-            x[0] *= 1 + perturbation
-            kernel = SphericalKernel(x, origin=(0, 0), bandwidth=1.5)
-            q = spatial_q_test(np.eye(n), kernel, return_pval=False)
-            s = kernel._factor[q.argmax()]
-            parts = kernel._components(1, s, n - 1, -s if test else None)
-            cells.append((kernel, parts))
+        x = np.random.default_rng(97).normal(size=(n, 2))
+        angles = 2 * np.pi * np.arange(n) / n
+        angles[0] += 0.01
+        ring = np.column_stack((np.cos(angles), np.sin(angles)))
+        genes = ["A"] + ["B"] * (n - 1)
+        cells = [(x, genes, "single"), (x, genes, "balanced"), (x, genes, "balanced")]
+        for group in ("high1", "high2"):
+            cells.extend([(ring, genes, group), (x, genes, group)])
+        detector = DetectorSpherical().setup_data(make_slide(cells))
+        options = {"features": ["A"], "pairs": [("A", "B")], "groupby": "type"}
+        with pytest.warns(RuntimeWarning, match="singleton label") as caught:
+            rows = pd.concat(detector.iter_statistics(**options)).set_index("group")
+        assert len(caught) == 1
+        assert rows.loc["single"].calibration.eq("exact").all()
+        assert not rows.loc["single"].dominant_singleton.any()
+        assert rows.loc["balanced"].calibration.eq("analytical").all()
+        assert rows.loc["balanced"].status.eq("ok").all()
+        np.testing.assert_allclose(rows.loc["balanced"].max_variance_fraction, 0.5)
+        assert not rows.loc["balanced"].dominant_singleton.any()
+        assert rows.loc["high1"].max_variance_fraction.gt(2 / 3).all()
+        assert rows.loc["high1"].dominant_singleton.all()
+        assert rows.loc["high1"].status.eq("dominant_singleton").all()
+        assert rows.loc["high1"].calibration.eq("analytical").all()
 
-        def batch(indices):
-            acc = FixedCountSum(test, population=True, return_pval=True)
-            for i in indices:
-                kernel, parts = cells[i]
-                acc.add(kernel, 1, n - 1, parts, cell_id=i)
-            return acc
+        moments = np.zeros((2, 3))
+        for coords in (ring, x):
+            kernel = SphericalKernel(coords, origin=(0, 0), bandwidth=1.5)
+            _, d, f, shape, _ = kernel._geometry
+            moments += cell_model(n, 1, n - 1, d, f, shape, kernel._singleton_variance)[1]
+        for row in rows.loc["high1"].itertuples():
+            tail = signed_tail(moments, int(row.test == "R"))
+            if row.test == "Q":
+                expected = tail(row.excess)[0]
+            else:
+                expected = tail(abs(row.excess))[0] + tail(-abs(row.excess))[1]
+            assert row.P_value == pytest.approx(expected)
+            assert row.P_adj == pytest.approx(expected)
 
-        leader, background = batch([0]), batch([1])
-        target = leader.result()["excess"] + background.result()["excess"]
-        expected = rejection_tail(
-            background._gamma_moments, test, mixture=leader._largest_cell.mixture
-        )(abs(target) if test else target)
-        assert 0 < expected < 0.05
-        for first, second in [(0, 1), (1, 0)]:
-            merged = batch([first])
-            merged.merge(batch([second]))
-            for acc in (merged, batch([first, second])):
-                assert acc.result()["P_value"] == pytest.approx(expected, rel=1e-5)
+        scores = pd.concat(detector.iter_statistics(**options, return_pval=False)).set_index(
+            "group"
+        )
+        np.testing.assert_array_equal(scores.dominant_singleton, rows.dominant_singleton)
 
     def test_fixed_count_merge_checks_settings_before_updating(self):
         from sonic.spherical._calibration import FixedCountSum
@@ -643,12 +736,9 @@ class TestFixedCountCalibration:
         for cell_id in (0, 1):
             group.add(kernel, 2, 78, parts, cell_id=cell_id)
         row = group.result()
-        for save_legacy_state in (False, True):
-            if save_legacy_state:
-                del group._mixture_background
-            pd.testing.assert_series_equal(
-                pd.Series(pickle.loads(pickle.dumps(group)).result()), pd.Series(row)
-            )
+        pd.testing.assert_series_equal(
+            pd.Series(pickle.loads(pickle.dumps(group)).result()), pd.Series(row)
+        )
 
     def test_fixed_count_checkpoint_requires_every_initialized_attribute(self):
         import pickle

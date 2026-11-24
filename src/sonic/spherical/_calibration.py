@@ -17,8 +17,9 @@ with independent label assignments. For each gamma component, sum its
 variances and modeled third central moments across cells. Fit one centered
 gamma for Q or a difference of two for R, then evaluate the group tail.
 If only one cell contributes null variance, use its single-cell tail.
-See :ref:`spherical-fixed-count` for the equations. A large contribution from cells with
-concentrated sites flags an approximate tail. See :ref:`spherical-calibration-diagnostics`
+See :ref:`spherical-fixed-count` for the equations. A large contribution from
+cells with concentrated sites or from one singleton cell flags an approximate tail.
+See :ref:`spherical-calibration-diagnostics`
 for the thresholds, decision order, and output flags.
 
 See :func:`~sonic.spherical._calibration.moments` for the exact single-cell
@@ -27,7 +28,7 @@ null means and variances of Q and R.
 
 import math
 from dataclasses import dataclass
-from functools import cached_property, lru_cache
+from functools import lru_cache
 from itertools import product
 
 import numpy as np
@@ -40,6 +41,18 @@ HIGH_VARIANCE_SHARE_WARNING = (
     "Cells with concentrated molecule sites account for a large share of this test's "
     "null variance. The approximate p-value can be too small."
 )
+
+DOMINANT_SINGLETON_WARNING = (
+    "One cell with a singleton label accounts for a large share of the group's null variance. "
+    "The analytical p-value can be inaccurate."
+)
+
+
+def _large_variance_share(fraction, n_variable):
+    """Use the same strict cutoff for site concentration and singleton dominance."""
+    cutoff = max(0.25, 2 / (n_variable + 1)) if n_variable > 1 else 0.0
+    return fraction > cutoff and not math.isclose(fraction, cutoff, rel_tol=1e-12)
+
 
 # Group products A[i,j] * A[k,l] by which indices are equal.
 # For example, (0, 0, 1, 1) represents i = j and k = l with two distinct sites.
@@ -344,71 +357,6 @@ def signed_tail(state, test, nodes=32):
     return tail
 
 
-def atom_bins(atoms, bins=96):
-    """Summarize equally probable null scores in equal-width bins.
-
-    Parameters
-    ----------
-    atoms : ndarray of shape (n_atoms,)
-        Nonempty array of centered null scores, including ties.
-    bins : int, default 96
-        Number of bins.
-
-    Returns
-    -------
-    values : ndarray
-        Mean score in each occupied bin, in ascending bin order.
-    weights : ndarray
-        Fraction of scores in each corresponding bin. The weights sum to one.
-    """
-    counts, edges = np.histogram(atoms, bins=bins)
-    sums, _ = np.histogram(atoms, bins=edges, weights=atoms)
-    keep = counts > 0
-    return sums[keep] / counts[keep], counts[keep] / len(atoms)
-
-
-def rejection_tail(state, test, *, mixture=None, nodes=32):
-    """Build the p-value function for a Q or R score.
-
-    For the population-level score, one dominant cell can account for much of the
-    group's null variance. Supplying ``mixture`` allows keeping the score shifts
-    caused by that cell's label assignments. The gamma model describes the
-    remaining variation.
-
-    Parameters
-    ----------
-    state : ndarray of shape (2, 3)
-        Component variances and modeled third central moments for the gamma
-        part of the score sum. Columns are Q, positive R, and subtracted R.
-    test : {0, 1}
-        Use 0 for Q and 1 for R.
-    mixture : tuple of two ndarrays, optional
-        ``(offsets, weights)`` from binned, centered singleton scores. Each
-        weight is the fraction of singleton placements in that bin. The default
-        uses a single offset of zero.
-    nodes : int, default 32
-        Number of quadrature points for the R tail.
-
-    Returns
-    -------
-    law : callable
-        ``law(t)`` returns a scalar p-value. Supply the signed excess above
-        the null mean for Q, or the absolute excess for R. For each offset
-        ``v``, use the upper tail at ``t - v``. For R, add the lower tail at
-        ``-t - v``. Average the results with the mixture weights.
-    """
-    values, weights = (0.0, 1.0) if mixture is None else mixture
-    tail = signed_tail(state, test, nodes)
-
-    def law(t):
-        upper = tail(t - values)[0]
-        if test == 1:
-            upper = upper + tail(-t - values)[1]
-        return float(np.clip(np.sum(upper * weights), 0, 1))
-
-    return law
-
-
 def variance(state, j):
     """Extract the null variance of a Q or R score from its component moments.
 
@@ -435,9 +383,6 @@ class _DiscreteNullDistribution:
     Each of the ``n`` sites has probability ``1/n`` of holding the singleton.
     If several sites give the same score, each site counts toward its probability.
 
-    For a single cell, :meth:`upper` uses all site scores. For a group test,
-    :attr:`mixture` summarizes the signed scores in bins on first use.
-
     Parameters
     ----------
     atoms : ndarray of shape (n,)
@@ -459,11 +404,6 @@ class _DiscreteNullDistribution:
         edge = target - 1e-12 * max(1.0, abs(target))
         return 1.0 - np.searchsorted(self.sorted_values, edge) / len(self.atoms)
 
-    @cached_property
-    def mixture(self):
-        """Return each occupied bin's mean centered score and fraction of sites."""
-        return atom_bins(self.atoms)
-
 
 def _finite_law(kernel, a, b, test):
     """Return the cell's cached singleton distribution."""
@@ -477,7 +417,7 @@ def _finite_law(kernel, a, b, test):
 
 @dataclass(frozen=True, slots=True)
 class _LargestVarianceCell:
-    """Keep the diagnostics and optional singleton law of one cell."""
+    """Keep the leading cell's diagnostics and its exact p-value when available."""
 
     cell_id: object
     n_molecules: int
@@ -485,9 +425,8 @@ class _LargestVarianceCell:
     variance: float
     concentrated: bool
     sparse: bool
+    singleton: bool
     exact_pvalue: float | None = None
-    mixture: tuple[np.ndarray, np.ndarray] | None = None
-    gamma_moments: np.ndarray | None = None
 
 
 class FixedCountSum:
@@ -589,24 +528,16 @@ class FixedCountSum:
             if cell_variance > self._max_concentrated_variance:
                 self._max_concentrated_variance = cell_variance
                 self._max_concentrated_cell_id = cell_id
-        # Also track the cell with the largest variance.
-        if self._largest_cell is not None and cell_variance <= self._largest_cell.variance:
-            if self._largest_cell.mixture is not None:
-                self._mixture_background += moments
-            self._gamma_moments += moments
-            return
-        # Handle singletons with exact null and record the mixture for population tests.
-        exact_pvalue = mixture = None
-        if self.return_pval:
-            finite = _finite_law(kernel, a, b, j)
-            if finite is not None:
-                excess = components.sum() - means[j]
-                exact_pvalue = finite.upper(abs(excess) if j else excess)
-                if self.population:
-                    mixture = finite.mixture
-        # Stores the null variance and third moments from all cells except the leading cell.
-        self._mixture_background = self._gamma_moments.copy() if mixture is not None else None
         self._gamma_moments += moments
+        # Keep diagnostics for the first cell with the largest variance.
+        if self._largest_cell is not None and cell_variance <= self._largest_cell.variance:
+            return
+        singleton = _has_singleton_law(n, a, b, j)
+        exact_pvalue = None
+        if self.return_pval and singleton and self._n_variable_cells == 1:
+            finite = _finite_law(kernel, a, b, j)
+            excess = components.sum() - means[j]
+            exact_pvalue = finite.upper(abs(excess) if j else excess)
         self._largest_cell = _LargestVarianceCell(
             cell_id=cell_id,
             n_molecules=n,
@@ -614,9 +545,8 @@ class FixedCountSum:
             variance=cell_variance,
             concentrated=concentrated,
             sparse=(min(a, b) if j else min(a, n - a)) <= 3,
+            singleton=singleton,
             exact_pvalue=exact_pvalue,
-            mixture=mixture,
-            gamma_moments=moments if mixture is not None else None,
         )
 
     def merge(self, other):
@@ -648,52 +578,38 @@ class FixedCountSum:
         if cell is not None and (
             self._largest_cell is None or cell.variance > self._largest_cell.variance
         ):
-            self._mixture_background = (
-                self._gamma_moments + other._mixture_background
-                if cell.mixture is not None
-                else None
-            )
             self._largest_cell = cell
-        elif self._largest_cell is not None and self._largest_cell.mixture is not None:
-            self._mixture_background += other._gamma_moments
         self._gamma_moments += other._gamma_moments
         if other._invalid_reason == "degenerate_support":
             self.note_degenerate_support()
 
-    def _population_status(self, concentrated_fraction):
-        """Flag a large combined variance share among cells with concentrated sites."""
-        m = self._n_variable_cells
-        # In a small group a single equal-share cell should not trigger the warning.
-        cutoff = max(0.25, 2 / (m + 1)) if m > 1 else 0.0
-        if concentrated_fraction > cutoff and not math.isclose(
-            concentrated_fraction, cutoff, rel_tol=1e-12
-        ):
-            return "high_variance_share_from_concentrated_cells"
-        return "ok"
+    def _calibrate(self, excess, total, *, nodes=32):
+        """Return the p-value and calibration method for an eligible group or cell."""
+        if total == 0:
+            return 1.0, "constant"
+        if self._n_variable_cells == 1 and self._largest_cell.exact_pvalue is not None:
+            return self._largest_cell.exact_pvalue, "exact"
 
-    def _calibrate(self, excess, total, concentrated_fraction, *, nodes=32):
-        """Return the p-value, calibration method, and status for this sum."""
-        cell = self._largest_cell
-        if cell is None:
-            return 1.0, "constant", "constant_null"
-        if self._n_variable_cells == 1 and cell.exact_pvalue is not None:
-            return cell.exact_pvalue, "exact", "ok"
-        j = self.test
-        target = abs(excess) if j else excess
-        m = self._n_variable_cells
-        if self.population:
-            # Check if the score is dominated by concentrated cells.
-            status = self._population_status(concentrated_fraction)
+        tail = signed_tail(self._gamma_moments, self.test, nodes)
+        if self.test == 0:
+            p = tail(excess)[0]
         else:
-            status = "concentrated_sites" if cell.concentrated else "ok"
-        if status == "ok" and m == 1 and cell.sparse:
-            status = "sparse"
+            target = abs(excess)
+            p = tail(target)[0] + tail(-target)[1]
+        return float(np.clip(p, 0, 1)), "analytical"
 
-        if m > 1 and cell.mixture is not None and cell.variance > 0.25 * total:
-            tail = rejection_tail(self._mixture_background, j, mixture=cell.mixture, nodes=nodes)
-            return tail(target), "discrete_mixture", status
-        p = rejection_tail(self._gamma_moments, j, nodes=nodes)(target)
-        return p, "analytical", status
+    def _analytical_status(self, concentrated_fraction, dominant_singleton):
+        """Select the warning for an analytical tail. Site concentration has priority."""
+        m = self._n_variable_cells
+        if self.population and _large_variance_share(concentrated_fraction, m):
+            return "high_variance_share_from_concentrated_cells"
+        if dominant_singleton:
+            return "dominant_singleton"
+        if not self.population and self._largest_cell.concentrated:
+            return "concentrated_sites"
+        if m == 1 and self._largest_cell.sparse:
+            return "sparse"
+        return "ok"
 
     def result(self, *, nodes=32):
         """Return the observed score, null moments, cell diagnostics, and status.
@@ -711,7 +627,8 @@ class FixedCountSum:
             identifies the largest variance contributor overall and among cells
             with concentrated molecule sites. It reports their count among eligible
             cells and their combined share of null variance. A high share flags
-            an approximate p-value.
+            an approximate p-value. The population field ``dominant_singleton``
+            identifies a leading singleton cell above the same variance-share cutoff.
         """
         valid = self._n_eligible_cells > 0
         cell = self._largest_cell
@@ -732,11 +649,18 @@ class FixedCountSum:
             "max_variance_fraction": cell.variance / total if cell else np.nan,
             "status": "ok" if valid else self._invalid_reason,
         }
+        dominant_singleton = False
         if self.population:
+            dominant_singleton = (
+                self._n_variable_cells > 1
+                and cell.singleton
+                and _large_variance_share(row["max_variance_fraction"], self._n_variable_cells)
+            )
             if cell:
                 concentrated_fraction = min(self._concentrated_variance / total, 1.0)
             peak = self._max_concentrated_variance
             row.update(
+                dominant_singleton=dominant_singleton,
                 n_variable_cells=self._n_variable_cells,
                 n_concentrated_cells=self._n_concentrated_cells,
                 concentrated_variance_fraction=concentrated_fraction,
@@ -751,9 +675,13 @@ class FixedCountSum:
         )
         if self.return_pval:
             if valid:
-                p, method, row["status"] = self._calibrate(
-                    excess, total, concentrated_fraction, nodes=nodes
-                )
+                p, method = self._calibrate(excess, total, nodes=nodes)
+                if method == "constant":
+                    row["status"] = "constant_null"
+                elif method == "analytical":
+                    row["status"] = self._analytical_status(
+                        concentrated_fraction, dominant_singleton
+                    )
             else:
                 p, method = np.nan, "unavailable"
             row.update(P_value=p, calibration=method)
@@ -767,12 +695,12 @@ class FixedCountSum:
             reason = f"missing required attributes {', '.join(sorted(missing))}"
         elif not all(math.isfinite(state[key]) for key in totals):
             reason = "non-finite concentration diagnostics"
+        elif state["_largest_cell"] is not None and not isinstance(
+            getattr(state["_largest_cell"], "singleton", None), (bool, np.bool_)
+        ):
+            reason = "missing singleton status for the largest variance contributor"
         else:
             self.__dict__.update(state)
-            cell = self._largest_cell
-            if cell is not None and cell.mixture is not None and "_mixture_background" not in state:
-                # Older checkpoints stored only the total and the leader's moments.
-                self._mixture_background = self._gamma_moments - cell.gamma_moments
             return
         raise ValueError(
             f"Stale FixedCountSum checkpoint: {reason}. "

@@ -11,6 +11,7 @@ from sonic.kernels.spherical import DegenerateSupport, SphericalKernel
 from sonic.spherical import iter_spatial_cells
 from sonic.spherical._calibration import (
     CONCENTRATED_SITES_WARNING,
+    DOMINANT_SINGLETON_WARNING,
     HIGH_VARIANCE_SHARE_WARNING,
     FixedCountSum,
 )
@@ -93,7 +94,7 @@ class DetectorSpherical(Detector):
     Use :meth:`iter_statistics` to read one result frame at a time. It uses
     one kernel per cell for all requested tests. If a kernel work array
     exceeds its allowance, ``MemoryError`` gives the cell ID and the minimum
-    budget for that allocation.
+    budget for that allocation. Spherical explanation maps are currently unimplemented.
     """
 
     _available_kernels = ("spherical",)
@@ -190,6 +191,11 @@ class DetectorSpherical(Detector):
         self._data_ready = True
         return self
 
+    def _require_setup(self):
+        """A configured transcript reader is sufficient for a per-cell kernel."""
+        if not self._data_ready:
+            raise RuntimeError("Call setup_data before computing spherical statistics")
+
     def iter_statistics(self, *, features=(), pairs=(), groupby=None, return_pval=True):
         """Yield Q and R results one cell or group at a time.
 
@@ -213,7 +219,9 @@ class DetectorSpherical(Detector):
         pandas.DataFrame
             One row per gene or pair. The ``test`` column identifies Q or R.
             ``statistic`` holds the score, and ``Feature_1`` and ``Feature_2``
-            identify the genes. Only R uses ``Feature_2``.
+            identify the genes. Only R uses ``Feature_2``. Group rows include
+            ``dominant_singleton`` and ``max_variance_fraction``. See
+            :ref:`spherical-calibration-diagnostics` for the warning thresholds.
 
         Notes
         -----
@@ -221,24 +229,25 @@ class DetectorSpherical(Detector):
         share one kernel per cell. Group results become available
         after the reader has processed all cells.
         """
-        if not self._data_ready:
-            raise RuntimeError("Call setup_data before computing spherical statistics")
+        self._require_setup()
         features = None if features is None else _requested_feature_names(features)
         pairs = list(_iter_unique_feature_pairs(pairs, normalize_pair=_requested_feature_names))
         if features == [] and not pairs:
             return
-        if groupby is None:
-            flag, message = "concentrated_sites", CONCENTRATED_SITES_WARNING
-        else:
-            flag, message = (
-                "high_variance_share_from_concentrated_cells",
-                HIGH_VARIANCE_SHARE_WARNING,
-            )
-        warned = False
+        pending_warnings = (
+            {"concentrated_sites": CONCENTRATED_SITES_WARNING}
+            if groupby is None
+            else {
+                "high_variance_share_from_concentrated_cells": HIGH_VARIANCE_SHARE_WARNING,
+                "dominant_singleton": DOMINANT_SINGLETON_WARNING,
+            }
+        )
         for frame in self._frames(features, pairs, groupby, return_pval):
-            if return_pval and not warned and not frame.empty and frame.status.eq(flag).any():
-                warnings.warn(message, RuntimeWarning, stacklevel=2)
-                warned = True
+            if return_pval and pending_warnings and not frame.empty:
+                for status in frame.status.unique():
+                    message = pending_warnings.pop(status, None)
+                    if message is not None:
+                        warnings.warn(message, RuntimeWarning, stacklevel=2)
             yield frame
 
     def _frames(self, features, pairs, groupby, return_pval):

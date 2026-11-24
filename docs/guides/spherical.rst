@@ -172,10 +172,8 @@ and set :math:`Z(0)=0`. With :math:`\rho=E_0[R]`, the two models are
 null mean and null variance each add across eligible cells. When only one cell
 has a variable null score, its tail determines the group p-value. Otherwise
 the detector fits the gamma components using their summed variances and
-modeled third central moments. If the cell with the largest variance supplies
-more than 25% of the group variance and has a supported singleton law, the
-detector combines its binned singleton distribution with the gamma model for
-the other cells (``calibration="discrete_mixture"``).
+modeled third central moments. Every group with two or more variable cells
+uses this analytical tail.
 
 .. _spherical-calibration-diagnostics:
 
@@ -204,10 +202,20 @@ Check eligibility and calibration
   variable cells, a share above :math:`\max(0.25,2/(m+1))` flags an approximate
   tail as ``high_variance_share_from_concentrated_cells``. With one variable
   cell, its site concentration sets the flag.
+* **Dominant singleton.** For two or more variable cells, inspect the cell with
+  the largest null variance. If it has a supported singleton law and its own
+  variance share exceeds the same cutoff, the group row has
+  ``dominant_singleton=True``. For two variable cells the cutoff is two thirds.
+  For seven or more it is one quarter. A share equal to the cutoff clears the
+  check. The row reports ``status="dominant_singleton"`` unless the concentration
+  warning takes priority. The boolean records singleton dominance in either case.
+  Both checks use the number of cells with positive null variance.
 
-Flagged approximate p-values remain in the BH adjustment. To inspect a
-flagged group, use ``max_concentrated_variance_cell_id`` to look up the
-largest contributor among cells with concentrated sites in the per-cell output.
+Flagged approximate p-values remain in the BH adjustment. For a dominant
+singleton, use ``max_variance_cell_id`` to find the leading cell in the
+per-cell output. For a site-concentration warning, use
+``max_concentrated_variance_cell_id`` to find the largest contributor among
+the cells with concentrated sites.
 For each gene or pair, a cell's share is its ``null_variance`` divided by the
 group's ``null_variance`` when the latter is positive.
 
@@ -231,7 +239,9 @@ location. Use ``cell_ordered=True`` only when transcripts follow cell-table
 row order across all batches. In-memory SpatialData also needs space for its
 largest source partition.
 
-The detector keeps a molecule-by-feature matrix for one cell in RAM.
+The detector keeps a molecule-by-feature matrix for one cell in RAM. Only
+degrees with positive weights occupy columns. For a radial-only analysis, set
+``order_weights=(1, 0, 0)`` when constructing the detector.
 ``memory_budget_bytes`` on ``DetectorSpherical`` (default 64 MiB) limits
 its main work arrays. The matrix may use half the budget, the feature Gram
 matrix one third when needed, and the detector's per-gene sums one quarter.

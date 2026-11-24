@@ -39,6 +39,20 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
+def _iter_unique_feature_pairs(pairs, *, normalize_pair=tuple):
+    """Yield pairs in request order and orientation, rejecting repeated or reversed pairs."""
+    seen = set()
+    for pair in pairs:
+        if isinstance(pair, str) or len(pair) != 2:
+            raise ValueError("Each pair must contain two feature names")
+        left, right = normalize_pair(pair)
+        key = frozenset((left, right))
+        if key in seen:
+            raise ValueError("Duplicate or reversed feature pair")
+        seen.add(key)
+        yield left, right
+
+
 def _gene_indices(gene_names, names) -> np.ndarray:
     """Return columns in request order. Only requested names must be unambiguous."""
     genes = gene_names if isinstance(gene_names, pd.Index) else pd.Index(gene_names)

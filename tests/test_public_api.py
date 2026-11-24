@@ -31,6 +31,7 @@ EXPECTED_ALL: list[str] = [
     "MatrixKernel",
     "FFTKernel",
     "NUFFTKernel",
+    "SphericalKernel",
     # Statistical tests
     "spatial_q_test",
     "spatial_q_test_fft_many",
@@ -38,6 +39,7 @@ EXPECTED_ALL: list[str] = [
     # Detectors
     "DetectorIrregular",
     "DetectorGrid",
+    "DetectorSpherical",
     # Cross-sample
     "ComparatorIrregular",
     "ComparatorGrid",
@@ -87,6 +89,8 @@ def test_every_public_name_resolves_and_documented():
 _CANONICAL_PATHS: dict[str, tuple[str, str]] = {
     "spatial_q_test_fft_many": ("sonic.statistics", "spatial_q_test_fft_many"),
     # name on sonic: (submodule, attribute on submodule)
+    "DetectorSpherical": ("sonic.detectors", "DetectorSpherical"),
+    "SphericalKernel": ("sonic.kernels", "SphericalKernel"),
     "MatrixKernel": ("sonic.kernels", "MatrixKernel"),
     "FFTKernel": ("sonic.kernels.fft", "FFTKernel"),
     "NUFFTKernel": ("sonic.kernels.nufft", "NUFFTKernel"),

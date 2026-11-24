@@ -4,18 +4,20 @@ sonic: kernel-based spatial pattern detection and comparison for spatial omics.
 The public top-level API is organised in four layers:
 
 1. **Kernels** — :class:`MatrixKernel` (dense / sparse), :class:`FFTKernel`
-   (regular grid), :class:`NUFFTKernel` (irregular 2D coordinates). The
+   (regular grid), :class:`NUFFTKernel` (irregular 2D coordinates), and
+   :class:`SphericalKernel` (physical molecule coordinates within one cell). The
    :class:`~sonic.kernels.Kernel` and
    :class:`~sonic.kernels.MatrixKernelBase` ABCs live in
    :mod:`sonic.kernels` and are intended for backend authors.
 2. **Statistical tests** — :func:`spatial_q_test` and :func:`spatial_r_test`.
    A single entry point per test dispatches on the kernel type (matrix, FFT,
-   or NUFFT). Signature: ``(x, kernel, null_params=None, return_pval=True,
+   NUFFT, or spherical). Signature: ``(x, kernel, null_params=None, return_pval=True,
    is_standardized=False)``.
    :func:`spatial_q_test_fft_many` shares transforms across compatible FFT kernels.
 3. **Detectors** — :class:`DetectorIrregular` consumes :class:`anndata.AnnData`
    (irregular grids, matrix/NUFFT backends); :class:`DetectorGrid` consumes
    :class:`spatialdata.SpatialData` (regular grids, FFT backend).
+   :class:`DetectorSpherical` streams segmented transcript points from SpatialData.
 4. **Comparators** — cross-sample pattern comparison:
    :class:`ComparatorIrregular` on a list of AnnData (NUFFT backend);
    :class:`ComparatorGrid` on a list of SpatialData (FFT backend).
@@ -43,7 +45,8 @@ from sonic.api import Comparator, Detector
 from sonic.comparators import ComparatorGrid, ComparatorIrregular
 from sonic.detectors.grid import DetectorGrid
 from sonic.detectors.irregular import DetectorIrregular
-from sonic.kernels import MatrixKernel
+from sonic.detectors.spherical import DetectorSpherical
+from sonic.kernels import MatrixKernel, SphericalKernel
 from sonic.kernels.fft import FFTKernel
 from sonic.kernels.nufft import NUFFTKernel
 from sonic.statistics import spatial_q_test, spatial_q_test_fft_many, spatial_r_test
@@ -59,6 +62,7 @@ __all__ = [
     "MatrixKernel",
     "FFTKernel",
     "NUFFTKernel",
+    "SphericalKernel",
     # Statistical tests
     "spatial_q_test",
     "spatial_q_test_fft_many",
@@ -66,6 +70,7 @@ __all__ = [
     # Detectors
     "DetectorIrregular",
     "DetectorGrid",
+    "DetectorSpherical",
     # Cross-sample
     "ComparatorIrregular",
     "ComparatorGrid",

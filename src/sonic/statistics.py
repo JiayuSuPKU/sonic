@@ -1214,6 +1214,8 @@ def spatial_q_test(  # noqa: C901
     PSD Fourier kernels to moment matching, and recognized signed kernels to CLT.
     See :func:`compute_null_params` and :doc:`/guides/theory`.
 
+    SphericalKernel uses binary molecule labels and the fixed-count analytical null.
+
     Examples
     --------
     >>> coords = np.random.randn(100, 2)
@@ -1228,14 +1230,18 @@ def spatial_q_test(  # noqa: C901
     # Lazy imports — avoid circular dependency with the FFT / NUFFT modules.
     from sonic.kernels.fft import FFTKernel, _q_test_fft
     from sonic.kernels.nufft import NUFFTKernel, _q_test_nufft
+    from sonic.kernels.spherical import SphericalKernel
 
+    is_spherical = isinstance(kernel, SphericalKernel)
+    if is_spherical and (null_params is not None or is_standardized):
+        raise ValueError("Spherical tests require original binary labels and the fixed-count null")
     memory_budget_bytes = _parse_memory_budget(memory_budget_bytes)
     is_fft = isinstance(kernel, FFTKernel)
     is_nufft = isinstance(kernel, NUFFTKernel)
     _require_finite(Xn, "Q-test observations")
     # Prepare the null once for every backend before splitting features.
     # Score-only calls never estimate traces or fit a distribution.
-    if return_pval:
+    if return_pval and not is_spherical:
         null_params = _prepare_q_null(kernel, null_params)
 
     # Determine M on the trailing axis.
@@ -1244,7 +1250,12 @@ def spatial_q_test(  # noqa: C901
         chunk_size, kernel, M, memory_budget_bytes=memory_budget_bytes
     )
 
-    if is_fft:
+    if is_spherical:
+
+        def _dispatch(X):
+            return kernel._binary_test(X, None, return_pval)
+
+    elif is_fft:
 
         def _dispatch(X):
             return _q_test_fft(
@@ -1565,6 +1576,8 @@ def spatial_r_test(  # noqa: C901
     :math:`\\mathcal{N}(0, \\mathrm{trace}((HKH)^2))` on z-scored inputs.
     See :doc:`/guides/theory` and :doc:`/guides/scaling`.
 
+    SphericalKernel uses paired, disjoint binary labels and the fixed-count analytical null.
+
     Examples
     --------
     >>> coords = np.random.randn(100, 2)
@@ -1576,7 +1589,11 @@ def spatial_r_test(  # noqa: C901
     # Lazy imports — avoid circular dependency with the FFT / NUFFT modules.
     from sonic.kernels.fft import FFTKernel, _r_test_fft
     from sonic.kernels.nufft import NUFFTKernel, _r_test_nufft
+    from sonic.kernels.spherical import SphericalKernel
 
+    is_spherical = isinstance(kernel, SphericalKernel)
+    if is_spherical and (null_params is not None or is_standardized):
+        raise ValueError("Spherical tests require original binary labels and the fixed-count null")
     memory_budget_bytes = _parse_memory_budget(memory_budget_bytes)
     is_fft = isinstance(kernel, FFTKernel)
     is_nufft = isinstance(kernel, NUFFTKernel)
@@ -1584,13 +1601,18 @@ def spatial_r_test(  # noqa: C901
     _require_finite(Yn, "R-test Y observations")
 
     # Resolve var_R once (cached across chunks).
-    if return_pval and (null_params is None or "var_R" not in null_params):
+    if return_pval and not is_spherical and (null_params is None or "var_R" not in null_params):
         null_params = {**(null_params or {}), "var_R": _r_null_variance(kernel)}
 
     Mx = _feature_count(Xn, is_fft=is_fft)
     My = _feature_count(Yn, is_fft=is_fft)
 
-    if is_fft:
+    if is_spherical:
+
+        def _dispatch(X, Y):
+            return kernel._binary_test(X, Y, return_pval)
+
+    elif is_fft:
 
         def _dispatch(X, Y):
             return _r_test_fft(

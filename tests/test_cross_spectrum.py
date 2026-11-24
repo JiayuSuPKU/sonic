@@ -479,8 +479,8 @@ class TestInputs:
         "pairs, kwargs, message",
         [
             ([], {}, "at least one pair"),
-            (["ab"], {}, "at least one pair"),
-            ([("a",)], {}, "at least one pair"),
+            (["ab"], {}, "two feature names"),
+            ([("a",)], {}, "two feature names"),
             ([("a", "missing")], {}, "must exist"),
             ([("a", "b"), ("b", "a")], {}, "Duplicate"),
             ([("a", "b")], {"chunk_size": 1.5}, "positive integer"),

@@ -6,6 +6,7 @@ transcripts in the cell. Use the same locations for every feature. Measure dista
 from the cell or nuclear origin in physical units.
 """
 
+from sonic.spherical._calibration import FixedCountSum
 from sonic.spherical.basis import iter_basis_orders
 from sonic.spherical.data import TranscriptCell, iter_spatial_cells
 from sonic.spherical.transform import CellSpectrum, SphericalTransform
@@ -16,4 +17,5 @@ __all__ = [
     "TranscriptCell",
     "iter_basis_orders",
     "iter_spatial_cells",
+    "FixedCountSum",
 ]

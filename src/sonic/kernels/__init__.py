@@ -11,13 +11,14 @@ backend authors subclass:
 - :class:`FFTKernel` — regular-grid FFT-accelerated kernel.
 - :class:`NUFFTKernel` — irregular-coordinate NUFFT-accelerated
   kernel.
+- :class:`SphericalKernel` — nucleus- or cell-centered 2D/3D molecule kernel.
 
-All five are importable from this subpackage:
+All are importable from this subpackage:
 
     from sonic.kernels import FFTKernel, NUFFTKernel, MatrixKernel
     from sonic.kernels import Kernel, MatrixKernelBase  # for backend authors
 
-The three concrete classes are also re-exported at the top of the
+The concrete classes are also re-exported at the top of the
 :mod:`sonic` namespace.
 """
 
@@ -25,6 +26,7 @@ from sonic.kernels.base import Kernel, MatrixKernelBase
 from sonic.kernels.fft import FFTKernel
 from sonic.kernels.matrix import MatrixKernel
 from sonic.kernels.nufft import NUFFTKernel
+from sonic.kernels.spherical import SphericalKernel
 
 __all__ = [
     "Kernel",
@@ -32,4 +34,5 @@ __all__ = [
     "MatrixKernel",
     "FFTKernel",
     "NUFFTKernel",
+    "SphericalKernel",
 ]

@@ -11,6 +11,7 @@ SONIC
    guides/quickstart
    guides/kernels
    guides/multisample
+   guides/spherical
    guides/scaling
    guides/theory
    guides/faq

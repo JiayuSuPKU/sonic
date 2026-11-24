@@ -34,11 +34,13 @@ the factories deliberately reject mixed-type lists with a
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from sonic.comparators import ComparatorGrid, ComparatorIrregular
 from sonic.detectors.grid import DetectorGrid
 from sonic.detectors.irregular import DetectorIrregular
+from sonic.detectors.spherical import DetectorSpherical
 
 __all__ = ["Detector", "Comparator"]
 
@@ -84,6 +86,7 @@ def Detector(data: Any, **kwargs: Any) -> Any:  # noqa: N802 - factory mimics cl
 
     - :class:`anndata.AnnData` → :class:`~sonic.DetectorIrregular`.
     - :class:`spatialdata.SpatialData` → :class:`~sonic.DetectorGrid`.
+    - SpatialData or its backed path with ``backend="spherical"`` → :class:`~sonic.DetectorSpherical`.
 
     The data itself is **not** passed to the constructor — the caller
     is expected to chain ``.setup_data(data, ...)`` afterwards (the
@@ -113,6 +116,11 @@ def Detector(data: Any, **kwargs: Any) -> Any:  # noqa: N802 - factory mimics cl
     >>> det = det.setup_data(adata)
     >>> df = det.compute_qstat()
     """
+    if kwargs.get("backend") == "spherical":
+        if not isinstance(data, (str, Path)) and not _is_spatialdata(data):
+            raise TypeError("The spherical detector requires SpatialData or a local Zarr path")
+        kwargs.pop("backend")
+        return DetectorSpherical(**kwargs)
     if _is_anndata(data):
         return DetectorIrregular(**kwargs)
     if _is_spatialdata(data):

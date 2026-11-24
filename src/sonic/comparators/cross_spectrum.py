@@ -49,6 +49,7 @@ from sonic.kernels.nufft import _fourier_coefficients_2d_nufft
 from sonic.statistics import apply_bh_correction
 from sonic.utils import (
     _gene_indices,
+    _iter_unique_feature_pairs,
     _nufft_workspace_bytes,
     _parse_memory_budget,
     resolve_parallelism,
@@ -192,12 +193,9 @@ def _compute_cross_spectra(  # noqa: C901 — validation and two backend schedul
     chunk_size = comparator._resolve_chunk_spec(chunk_size)
 
     # Check the requested pairs and map them to the comparator's gene names.
-    pairs = tuple(pairs)
-    if not pairs or any(isinstance(p, str) or len(p) != 2 for p in pairs):
+    pairs = tuple(_iter_unique_feature_pairs(pairs))
+    if not pairs:
         raise ValueError("Provide at least one pair of feature names")
-    pairs = tuple(tuple(p) for p in pairs)
-    if len({frozenset(p) for p in pairs}) != len(pairs):
-        raise ValueError("Duplicate or reversed duplicate pairs are not allowed")
     columns = _gene_indices(comparator.gene_names, np.asarray(pairs, dtype=object).ravel())
     gene_columns, pair_indices = np.unique(columns, return_inverse=True)
     genes = tuple(comparator.gene_names[i] for i in gene_columns)

@@ -1,0 +1,686 @@
+"""Independent operator and fixed-count checks for the public spherical detector."""
+
+import warnings
+from itertools import combinations
+
+import numpy as np
+import pandas as pd
+import pytest
+from anndata import AnnData
+from scipy import sparse
+from scipy.special import eval_legendre, jv, roots_legendre, spherical_jn
+from spatialdata import SpatialData
+from spatialdata.models import PointsModel
+
+from sonic import Detector, DetectorSpherical, SphericalKernel, spatial_q_test, spatial_r_test
+
+
+def dense(x, h, q, weights=(0.5, 0.35, 0.15)):
+    n, d = x.shape
+    r = np.linalg.norm(x, axis=1)
+    unit = np.divide(x, r[:, None], out=np.zeros_like(x), where=r[:, None] > 0)
+    cosine = np.clip(unit @ unit.T, -1, 1)
+    nodes, w = roots_legendre(q)
+    t = 4 * (nodes + 1)
+    w = w * t ** (d - 1) * np.exp(-0.5 * t**2)
+    center = np.eye(n) - np.ones((n, n)) / n
+    k = np.zeros((n, n))
+    for degree, weight in enumerate(weights):
+        if weight == 0:
+            continue
+        radial = (jv if d == 2 else spherical_jn)(degree, r[:, None] * t / h)
+        angular = np.cos(degree * np.arccos(cosine)) if d == 2 else eval_legendre(degree, cosine)
+        block = ((radial * w) @ radial.T) * angular
+        k += weight * block / np.trace(center @ block @ center)
+    norms = np.sqrt(np.diag(k))
+    denom = norms[:, None] * norms
+    k = center @ np.divide(k, denom, out=np.zeros_like(k), where=denom > 0) @ center
+    return k / np.trace(k)
+
+
+def make_slide(cells):
+    points = []
+    for i, (coords, genes, _) in enumerate(cells):
+        frame = pd.DataFrame(coords, columns=list("xyz"[: coords.shape[1]]))
+        frame["feature_name"], frame["cell_index"] = genes, str(i)
+        points.append(frame)
+    obs = pd.DataFrame(
+        {"type": [g for _, _, g in cells]}, index=[str(i) for i in range(len(cells))]
+    )
+    for axis in "xyz":
+        obs["nucleus_centroid_" + axis] = 0.0
+    return SpatialData(
+        points={
+            "transcripts": PointsModel.parse(pd.concat(points, ignore_index=True), npartitions=2)
+        },
+        tables={"cells": AnnData(obs=obs)},
+    )
+
+
+class TestSphericalKernel:
+    @pytest.mark.parametrize("dimension", [2, 3])
+    def test_dense_operator_and_invariances(self, dimension):
+        rng = np.random.default_rng(7531)
+        x = rng.normal(size=(33, dimension)) * 3
+        x[0] = 0
+        settings = {"origin": np.zeros(dimension), "bandwidth": 1.5}
+        kernel = SphericalKernel(x, **settings)
+        expected = dense(x, 1.5, kernel.quadrature_order)
+        z = rng.normal(size=(len(x), 4))
+        y = rng.normal(size=z.shape)
+        np.testing.assert_allclose(kernel.Kx(z), expected @ z, atol=2e-12)
+        np.testing.assert_allclose(
+            kernel.xtKx(sparse.csc_matrix(z)),
+            np.sum(z * (expected @ z), axis=0),
+            atol=2e-12,
+        )
+        np.testing.assert_allclose(
+            kernel.xtKy(z, y), np.sum(z * (expected @ y), axis=0), atol=2e-12
+        )
+        np.testing.assert_allclose(
+            kernel.eigenvalues(), np.linalg.eigvalsh(expected)[::-1], atol=2e-12
+        )
+        assert kernel.square_trace() == pytest.approx(np.sum(expected**2))
+        assert kernel.trace() == pytest.approx(expected.trace())
+        assert kernel.effective_sites == pytest.approx(1 / np.sum(expected.diagonal() ** 2))
+        assert kernel._geometry[-1] == kernel.effective_sites
+        rot = np.linalg.qr(rng.normal(size=(dimension, dimension)))[0]
+        shifted = SphericalKernel(
+            1000 * (x @ rot) + 3,
+            origin=np.full(dimension, 3),
+            bandwidth=1500,
+            quadrature_order=2 * kernel.quadrature_order,
+        )
+        np.testing.assert_allclose(shifted.Kx(z), expected @ z, atol=2e-9)
+
+    @pytest.mark.parametrize("dimension", [2, 3])
+    @pytest.mark.parametrize("weights", [(0, 1, 0), (0, 0, 1)])
+    def test_angular_kernel_with_molecule_at_origin(self, dimension, weights):
+        x = np.random.default_rng(51).normal(size=(32, dimension))
+        x[0] = 0
+        k = SphericalKernel(x, origin=x[0], bandwidth=1.5, order_weights=weights)
+        expected = dense(x, 1.5, k.quadrature_order, weights)
+        np.testing.assert_allclose(k.Kx(np.eye(len(x))), expected, atol=2e-12)
+        assert np.isfinite(spatial_q_test(np.arange(len(x)) == 0, k)).all()
+
+    @pytest.mark.parametrize("as_sparse", [sparse.csr_array, sparse.coo_array])
+    def test_sparse_label_vectors_match_dense(self, as_sparse):
+        x = np.random.default_rng(81).normal(size=(30, 2))
+        k = SphericalKernel(x, origin=(0, 0), bandwidth=1.5)
+        a, b = np.arange(len(x)) < 5, np.arange(len(x)) >= 24
+        assert spatial_q_test(as_sparse(a), k) == pytest.approx(spatial_q_test(a, k))
+        assert spatial_r_test(as_sparse(a), as_sparse(b), k) == pytest.approx(
+            spatial_r_test(a, b, k)
+        )
+
+    def test_gram_budget_checked_only_when_needed(self):
+        x = np.random.default_rng(89).normal(size=(24, 3))
+        labels = np.arange(len(x)) < 6
+        settings = {"origin": (0, 0, 0), "bandwidth": 1.5, "quadrature_order": 32}
+        gram_bytes = (9 * 32) ** 2 * 8
+        minimum = 3 * gram_bytes
+        kernel = SphericalKernel(x, **settings, memory_budget_bytes=minimum - 1)
+        score = spatial_q_test(labels, kernel, return_pval=False)
+        with pytest.raises(MemoryError, match=f"Feature Gram matrix requires {gram_bytes} bytes"):
+            spatial_q_test(labels, kernel)
+        kernel = SphericalKernel(x, **settings, memory_budget_bytes=minimum)
+        assert spatial_q_test(labels, kernel)[0] == pytest.approx(score)
+
+    @pytest.mark.parametrize(
+        "effective,n,flagged",
+        [
+            (8.0, 8, False),
+            (10.0, 39, False),
+            (10.0, 40, True),
+            (np.nextafter(10.0, np.inf), 80, False),
+            (9.0, 36, True),
+            (np.nextafter(9.0, np.inf), 36, False),
+        ],
+    )
+    def test_effective_site_concentration_cutoffs(self, effective, n, flagged):
+        assert SphericalKernel._sites_are_concentrated(effective, n) is flagged
+
+    def test_saved_kernel_rebuilds_old_site_geometry(self):
+        import pickle
+
+        x = np.random.default_rng(22).normal(size=(45, 2))
+        kernel = SphericalKernel(x, origin=(0, 0), bandwidth=1.5)
+        geometry = kernel._geometry
+        effective = kernel.effective_sites
+        old_share = np.sort(geometry[0])[-2:].sum()
+        assert kernel.concentrated_sites is False
+        kernel.__dict__["concentrated_sites"] = True
+        kernel.__dict__["_geometry"] = (*geometry[:-1], old_share)
+        kernel.__dict__["_site_geometry"] = (*geometry[:2], old_share)
+        reopened = pickle.loads(pickle.dumps(kernel))
+        assert reopened._geometry[-1] == reopened.effective_sites == effective
+        assert reopened.concentrated_sites is False
+
+
+class TestDetectorSpherical:
+    @pytest.mark.parametrize(
+        ("pairs", "message"),
+        [
+            ([("A", "A")], "Duplicate feature names"),
+            ([("A", "B"), ("B", "A")], "Duplicate or reversed"),
+            ([("A", 1)], "nonempty strings"),
+        ],
+    )
+    def test_invalid_spherical_pairs(self, pairs, message):
+        detector = DetectorSpherical(bandwidth=1.5).setup_data(None)
+        with pytest.raises(ValueError, match=message):
+            detector.compute_rstat(pairs=pairs)
+
+    def test_data_api_aggregation_and_low_level_agreement(self, tmp_path):
+        rng = np.random.default_rng(554)
+        x = rng.normal(size=(110, 2))
+        genes = np.array(["A"] * 20 + ["B"] * 30 + ["background"] * 60)
+        data = make_slide([(x, genes, "t"), (x * 1.3, genes, "t"), (x, genes, "u")])
+        path = tmp_path / "slide.zarr"
+        data.write(path)
+        det = Detector(path, backend="spherical").setup_data(path, cell_ordered=True)
+        cell = det.compute_rstat(pairs=[("A", "B")])
+        assert cell.attrs["spherical"]["bandwidth"] == 1.5
+        grouped = det.compute_rstat(["A", "B"], groupby="type")
+        t = grouped.set_index("group").loc["t"]
+        assert t.n_cells == t.n_cells_seen == 2
+        for name in ("R", "excess", "null_mean", "null_variance", "degree_2"):
+            assert t[name] == pytest.approx(cell.iloc[:2][name].sum())
+        assert 1 < t.effective_cells <= 2 and 0.5 <= t.max_variance_fraction < 1
+        ref = cell.iloc[:2]
+        idx = ref.null_variance.idxmax()
+        assert t.max_variance_cell_id == ref.loc[idx, "cell_id"]
+        assert t.max_variance_cell_n_molecules == len(x)
+        assert pd.isna(t.max_concentrated_variance_cell_id)
+        assert np.isnan(t.max_concentrated_variance_fraction)
+        assert t.n_concentrated_cells == 0 and t.concentrated_variance_fraction == 0
+        assert t.max_variance_cell_effective_sites == pytest.approx(ref.loc[idx, "effective_sites"])
+        assert t.max_variance_fraction == pytest.approx(ref.null_variance.max() / t.null_variance)
+        k = SphericalKernel(x, origin=[0, 0], bandwidth=1.5)
+        q, p = spatial_q_test(
+            sparse.csc_matrix(np.stack([genes == "A", genes == "B"], axis=1)),
+            k,
+            chunk_size=1,
+        )
+        qframe = det.compute_qstat(["A", "B", "absent"])
+        np.testing.assert_allclose(q, qframe.Q[:2])
+        np.testing.assert_allclose(p, qframe.P_value[:2])
+        rr, rp = spatial_r_test(genes == "A", genes == "B", k)
+        assert (rr, rp) == pytest.approx((cell.R[0], cell.P_value[0]))
+        assert qframe.iloc[2].status == "absent_or_constant_label" and np.isnan(
+            qframe.iloc[2].P_value
+        )
+        assert qframe.iloc[2].n_molecules == len(x)
+        assert "P_value" not in det.compute_qstat(["A"], return_pval=False)
+        assert list(det.compute_qstat([], groupby="type").Q) == []
+        with pytest.raises(ValueError, match="binary"):
+            spatial_q_test(np.linspace(0, 1, len(x)), k)
+        with pytest.raises(ValueError, match="disjoint"):
+            spatial_r_test(genes == "A", genes == "A", k)
+        with pytest.raises(ValueError, match="original binary"):
+            spatial_q_test(genes == "A", k, is_standardized=True)
+
+    def test_group_variance_handles_constant_and_missing_labels(self):
+        small = (np.eye(2), ["A", "B"], "mixed")
+        rng = np.random.default_rng(31)
+        large = (rng.normal(size=(40, 2)), ["A"] * 8 + ["B"] * 9 + ["other"] * 23, "mixed")
+        det = DetectorSpherical(bandwidth=1.5).setup_data(
+            make_slide([small, large, (*small[:2], "constant")])
+        )
+        cells = det.compute_qstat("A", return_pval=False).set_index("cell_id")
+        groups = det.compute_qstat(["A", "absent"], groupby="type", return_pval=False)
+        q = groups[groups.Feature == "A"].set_index("group")
+        assert cells.loc["0", "effective_sites"] == pytest.approx(2)
+        assert q.loc["mixed", "Q"] == pytest.approx(cells.loc[["0", "1"], "Q"].sum())
+        assert q.loc["mixed", "null_variance"] == pytest.approx(cells.loc["1", "null_variance"])
+        assert q.loc["mixed", "max_variance_fraction"] == pytest.approx(1)
+        assert q.loc["constant", "null_variance"] == pytest.approx(0)
+        assert np.isnan(q.loc["constant", "max_variance_fraction"])
+        assert groups[groups.Feature == "absent"].null_variance.isna().all()
+
+    def test_single_cell_and_population_use_distinct_concentration_warnings(self):
+        rng = np.random.default_rng(423)
+        x = 1 + rng.normal(0, 0.002, (80, 2))
+        x[:2] += [[16, 0], [-16, 0]]
+        kernel = SphericalKernel(x, origin=(0, 0), bandwidth=1.5)
+        assert kernel.concentrated_sites is True
+        genes = np.array(["A"] * 2 + ["B"] * 76 + ["C", "other"])
+        a, b, c = genes == "A", genes == "B", genes == "C"
+
+        with pytest.warns(RuntimeWarning, match="Concentrated molecule sites") as caught:
+            _, p_q = spatial_q_test(np.column_stack([a, b]), kernel)
+        assert len(caught) == 1
+        with pytest.warns(RuntimeWarning, match="Concentrated molecule sites"):
+            _, p_r = spatial_r_test(a, b, kernel)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            spatial_q_test(a, kernel, return_pval=False)
+            spatial_r_test(a, b, kernel, return_pval=False)
+            _, exact = spatial_q_test(c, kernel)
+            _, exact_r = spatial_r_test(c, ~c, kernel)
+        assert np.isfinite([*p_q, p_r, exact, exact_r]).all()
+
+        det = DetectorSpherical(bandwidth=1.5).setup_data(make_slide([(x, genes, "t")]))
+        for options, flag, message in [
+            ({}, "concentrated_sites", "Concentrated molecule sites"),
+            (
+                {"groupby": "type"},
+                "high_variance_share_from_concentrated_cells",
+                "Cells with concentrated molecule sites",
+            ),
+        ]:
+            with pytest.warns(RuntimeWarning, match=message) as caught:
+                rows = next(det.iter_statistics(features=["A", "C"], pairs=[("A", "B")], **options))
+            assert len(caught) == 1
+            assert rows.status.tolist() == [flag, "ok", flag]
+            assert rows.calibration.tolist() == ["analytical", "exact", "analytical"]
+            np.testing.assert_allclose(rows.P_value, [p_q[0], exact, p_r])
+
+    @pytest.mark.parametrize("sites", [1, 2, 4])
+    def test_dominant_cell_warns_and_keeps_group_pvalue(self, sites):
+        rng = np.random.default_rng(54932)
+        n = 80
+        x = 1 + rng.normal(0, 0.002, (n, 2))
+        x[:sites] += np.array([[16, 0], [-16, 0], [0, 16], [0, -16]])[:sites]
+        genes = ["A"] * 2 + ["B"] * (n - 4) + ["other"] * 2
+        group = [(x, genes, "t")] + [
+            (rng.normal(size=(n, 2)), ["A"] * 8 + ["B"] * 9 + ["other"] * 63, "t")
+            for _ in range(11)
+        ]
+        det = DetectorSpherical(bandwidth=1.5).setup_data(make_slide(group))
+        with pytest.warns(RuntimeWarning, match="Cells with concentrated molecule sites") as caught:
+            rows = next(det.iter_statistics(features=["A"], pairs=[("A", "B")], groupby="type"))
+        assert len(caught) == 1
+        assert (rows.calibration == "analytical").all() and (
+            rows.status == "high_variance_share_from_concentrated_cells"
+        ).all()
+        assert rows.P_value.between(0, 1).all() and rows.P_adj.between(0, 1).all()
+        assert (rows.n_concentrated_cells == 1).all() and (
+            rows.n_variable_cells == len(group)
+        ).all()
+        np.testing.assert_allclose(rows.concentrated_variance_fraction, rows.max_variance_fraction)
+        assert (rows.max_variance_cell_id == "0").all()
+        assert (rows.max_variance_fraction > 0.25).all()
+        assert (rows.max_concentrated_variance_cell_id == rows.max_variance_cell_id).all()
+        np.testing.assert_allclose(
+            rows.max_concentrated_variance_fraction, rows.max_variance_fraction
+        )
+
+    def test_collective_concentration_warns_for_balanced_cells(self):
+        rng = np.random.default_rng(224)
+        cells = []
+        for _ in range(2):
+            x = 1 + rng.normal(0, 0.002, (80, 2))
+            x[0, 0] += 16
+            cells.append((x, ["A", "other"] + ["B"] * 78, "type"))
+        det = DetectorSpherical(bandwidth=1.5).setup_data(make_slide(cells))
+        with pytest.warns(RuntimeWarning, match="Cells with concentrated molecule sites"):
+            row = det.compute_rstat(pairs=[("A", "B")], groupby="type").iloc[0]
+        assert row.n_variable_cells == row.n_concentrated_cells == 2
+        assert row.max_variance_fraction < 2 / 3
+        assert row.concentrated_variance_fraction == pytest.approx(1.0)
+        assert (
+            row.status == "high_variance_share_from_concentrated_cells"
+            and np.isfinite(row.P_value)
+            and np.isfinite(row.P_adj)
+        )
+
+    def test_detector_factor_limit_and_retry(self, tmp_path):
+        rng = np.random.default_rng(227)
+        x = rng.normal(size=(1400, 3))
+        genes = ["rare"] + ["other"] * 7 + ["bg"] * 1392
+        data = make_slide([(x, genes, "t"), (np.ones((6, 3)), ["rare"] * 2 + ["bg"] * 4, "t")])
+
+        def detect(budget):
+            det = DetectorSpherical(bandwidth=1.5, memory_budget_bytes=budget).setup_data(
+                data, dimension=3, scratch_dir=tmp_path
+            )
+            return det.compute_rstat(pairs=[("rare", "other")])
+
+        # At 32 nodes the 3D factor has 288 columns and gets half the budget.
+        factor_bytes = len(x) * 288 * 8
+        minimum = 2 * factor_bytes
+        with pytest.raises(
+            MemoryError, match=f"Cell '0': Feature matrix requires {factor_bytes} bytes"
+        ) as error:
+            detect(minimum - 1)
+        assert f"allowance of {factor_bytes - 1} bytes" in str(error.value)
+        assert f"memory_budget_bytes to at least {minimum} bytes" in str(error.value)
+        assert not list(tmp_path.iterdir())
+
+        exact = detect(minimum)
+        large = detect(64 << 20)
+        np.testing.assert_allclose(exact.P_value, large.P_value, equal_nan=True)
+        assert exact.status.tolist() == ["sparse", "degenerate_support"]
+        assert not list(tmp_path.iterdir())
+
+    def test_grouped_detector_feature_sums_limit(self):
+        x = np.random.default_rng(50).normal(size=(205, 2))
+        genes = [f"g{i}" for i in range(len(x))]
+        data = make_slide([(x, genes, "t")])
+        det = DetectorSpherical(bandwidth=1.5, memory_budget_bytes=1 << 20).setup_data(data)
+        sum_bytes = len(genes) * 5 * 32 * 8
+        with pytest.raises(
+            MemoryError, match=f"Cell '0': Feature-sum matrix requires {sum_bytes} bytes"
+        ):
+            det.compute_qstat(groupby="type")
+        assert np.isfinite(det.compute_qstat(["g0"], groupby="type").Q.iloc[0])
+
+
+class TestFixedCountCalibration:
+    @pytest.mark.parametrize("d", [2, 3])
+    def test_exhaustive_moments_and_exact_tails(self, d):
+        n = 7
+        x = np.random.default_rng(879).normal(size=(n, d))
+        genes = np.array(["A", "B", "C", "C", "D", "D", "D"])
+        det = DetectorSpherical(bandwidth=1.5).setup_data(
+            make_slide([(x, genes, "one")]), dimension=d
+        )
+        q, r = next(
+            det.iter_statistics(features=["A", "C"], pairs=[("A", "B"), ("C", "D")])
+        ).groupby("test")
+        k = dense(x, 1.5, 32)
+
+        def v(a):
+            return a * (n - a) / (n * (n - 1))
+
+        for test, rows in (q, r):
+            for _, row in rows.iterrows():
+                a, b = int(row.count_1), int(row.count_2)
+                ref = []
+                for left in combinations(range(n), a):
+                    if test == "Q":
+                        ref.append(k[np.ix_(left, left)].sum() / v(a))
+                    else:
+                        for right in combinations(sorted(set(range(n)) - set(left)), b):
+                            ref.append(k[np.ix_(left, right)].sum() / np.sqrt(v(a) * v(b)))
+                ref = np.array(ref)
+                assert ref.mean() == pytest.approx(row.null_mean, abs=2e-12)
+                assert ref.var() == pytest.approx(row.null_variance, abs=2e-12)
+                assert row.statistic == pytest.approx(sum(row[f"degree_{i}"] for i in range(3)))
+                if test == "Q" and a == 1:
+                    assert row.P_value == pytest.approx((ref >= row.statistic - 1e-12).mean())
+                    assert row.calibration == "exact"
+                elif test == "R" and a == b == 1:
+                    # These seven sites have broad spatial support despite the small cell size.
+                    assert row.effective_sites > n / 4
+                    assert row.status == "sparse" and np.isfinite(row.P_value)
+
+    @pytest.mark.parametrize("perturbation", [0.0, 1e-6])
+    def test_nearly_tied_singleton_scores(self, perturbation):
+        n = 64
+        angle = np.arange(n) * (2 * np.pi / n)
+        x = np.column_stack([np.cos(angle), np.sin(angle)])
+        x[0] *= 1 + perturbation
+        k = SphericalKernel(x, origin=(0, 0), bandwidth=1.5)
+        # Enumerate all placements using scores alone, independently of calibration.
+        q = spatial_q_test(np.eye(n), k, return_pval=False)
+        a = np.arange(n) == q.argmax()
+        genes = np.where(a, "A", "B")
+        det = DetectorSpherical().setup_data(make_slide([(x, genes, "t")]))
+        target = q.max() - 1
+        for test, group in (("Q", None), ("R", "type")):
+            if test == "Q":
+                row = det.compute_qstat("A", groupby=group).iloc[0]
+                expected = (q >= q.max() - 1e-12).mean()
+            else:
+                row = det.compute_rstat(pairs=[("B", "A")], groupby=group).iloc[0]
+                expected = (abs(q - 1) >= abs(target) - 1e-12).mean()
+            assert row.P_value == pytest.approx(expected)
+            if perturbation:
+                assert 0 < expected < 1 and 0 < row.null_variance < 1e-13
+                assert row.null_variance == pytest.approx(q.var(), rel=1e-6, abs=0)
+                assert row.calibration == "exact"
+            else:
+                assert row.null_variance == 0 and row.calibration == "constant"
+
+    def test_noncomplementary_singletons_use_sparse_r_calibration(self):
+        n = 30
+        angle = 2 * np.pi * np.arange(n) / n
+        coords = np.column_stack([np.cos(angle), np.sin(angle)])
+        genes = ["A", "B"] + ["background"] * (n - 2)
+        det = DetectorSpherical(bandwidth=1.5).setup_data(make_slide([(coords, genes, "t")]))
+        rows = det.compute_rstat(pairs=[("A", "B"), ("A", "background"), ("background", "B")])
+        assert (rows.calibration == "analytical").all()
+        assert (rows.status == "sparse").all()
+        assert rows.P_value.between(0, 1).all()
+
+    @pytest.mark.parametrize("d", [2, 3])
+    def test_complementary_singleton_and_constant_null(self, d):
+        x = np.random.default_rng(117).normal(size=(12, d))
+        k = SphericalKernel(x, origin=np.zeros(d), bandwidth=1.5)
+        a = np.arange(len(x)) == 2
+        q, pq = spatial_q_test(a, k)
+        qc, pc = spatial_q_test(~a, k)
+        r, pr = spatial_r_test(a, ~a, k)
+        scores = len(a) * np.diag(dense(x, 1.5, k.quadrature_order))
+        assert (qc, pc) == pytest.approx((q, pq))
+        assert r == pytest.approx(-q)
+        assert pr == pytest.approx((abs(scores - 1) >= abs(q - 1) - 1e-12).mean())
+        k = SphericalKernel(x[:2], origin=np.zeros(d), bandwidth=1.5)
+        assert spatial_q_test(np.array([0, 1]), k) == pytest.approx((1.0, 1.0))
+
+    def test_dominant_singleton_keeps_discrete_mixture(self):
+        rng = np.random.default_rng(422)
+        x = 1 + rng.normal(0, 0.002, (80, 2))
+        x[0, 0] += 16
+        cells = [
+            (x, ["A"] + ["other"] * 79, "t"),
+            (rng.normal(size=(80, 2)), ["A"] * 8 + ["other"] * 72, "t"),
+        ]
+        det = DetectorSpherical(bandwidth=1.5).setup_data(make_slide(cells))
+        with pytest.warns(RuntimeWarning, match="Cells with concentrated molecule sites"):
+            row = det.compute_qstat(["A"], groupby="type").iloc[0]
+        assert (
+            row.status == "high_variance_share_from_concentrated_cells"
+            and row.calibration == "discrete_mixture"
+            and np.isfinite(row.P_value)
+        )
+
+    def test_fixed_count_calibration_detects_weak_localization_and_keeps_null_rate(self):
+        rng = np.random.default_rng(34781)
+        x = rng.normal(size=(100, 2)) * 2
+        k = SphericalKernel(x, origin=[0, 0], bandwidth=1.5)
+        radial = -np.linalg.norm(x, axis=1)
+        radial = (radial - radial.mean()) / radial.std()
+        rates = []
+        for beta in (0.0, 0.4):
+            race = rng.gumbel(size=(len(x), 2048)) + beta * radial[:, None]
+            labels = race >= np.partition(race, -10, axis=0)[-10]
+            _, p = spatial_q_test(labels, k, chunk_size=128)
+            rates.append((p <= 0.05).mean())
+        assert 0.03 < rates[0] < 0.07 and rates[1] > rates[0] + 0.025
+
+    @pytest.mark.parametrize("test", [0, 1])
+    @pytest.mark.parametrize(
+        "pattern,method",
+        [
+            ("ordinary", "analytical"),
+            ("singleton", "discrete_mixture"),
+            ("tie", "discrete_mixture"),
+        ],
+    )
+    def test_fixed_count_merge_matches_ordered_cells(self, test, pattern, method):
+        from sonic.spherical._calibration import FixedCountSum
+
+        rng = np.random.default_rng(438)
+        normal = rng.normal(size=(80, 2))
+        isolated = 1 + rng.normal(0, 0.002, size=(80, 2))
+        isolated[0, 0] += 16
+        ordinary = SphericalKernel(normal, origin=(0, 0), bandwidth=1.5)
+        spike = SphericalKernel(isolated, origin=(0, 0), bandwidth=1.5)
+        cells = [
+            ordinary,
+            spike if pattern != "ordinary" else ordinary,
+            spike if pattern == "tie" else ordinary,
+        ]
+
+        def batch(indices):
+            summary = FixedCountSum(test, population=True, return_pval=True)
+            for i in indices:
+                kernel = cells[i]
+                a = 1 if kernel is spike else 9
+                # Complementary labels have an exact singleton law for both tests.
+                b = kernel.n - a
+                left = kernel._factor[:a].sum(axis=0)
+                right = kernel._factor[a:].sum(axis=0)
+                parts = (
+                    kernel._components(a, left, b, right) if test else kernel._components(a, left)
+                )
+                summary.add(kernel, a, b, parts, cell_id=i)
+            return summary
+
+        expected = batch(range(3)).result()
+        assert expected["calibration"] == method
+        assert expected["max_variance_cell_id"] == (0 if pattern == "ordinary" else 1)
+        for split in range(4):
+            first, second = batch(range(split)), batch(range(split, 3))
+            first.merge(second)
+            pd.testing.assert_series_equal(pd.Series(first.result()), pd.Series(expected))
+
+    @pytest.mark.parametrize("order", [(0, 1, 2), (2, 0, 1), (0, 2, 1)])
+    def test_concentrated_cell_rank_is_independent_of_overall_rank(self, order):
+        from sonic.spherical._calibration import FixedCountSum
+
+        rng = np.random.default_rng(453)
+        ordinary = SphericalKernel(rng.normal(size=(80, 2)), origin=(0, 0), bandwidth=1.5)
+        coords = 1 + 0.002 * rng.normal(size=(80, 2))
+        coords[:2] += [[16, 0], [-16, 0]]
+        concentrated = SphericalKernel(coords, origin=(0, 0), bandwidth=1.5)
+
+        def batch(indices):
+            group = FixedCountSum(0, population=True, return_pval=True)
+            for idx in indices:
+                kernel, a = (ordinary, 2) if idx == 2 else (concentrated, 40)
+                score = kernel._components(a, kernel._factor[:a].sum(axis=0))
+                group.add(kernel, a, 80 - a, score, cell_id=idx)
+            return group
+
+        pair = batch([0, 2]).result()
+        assert 0.25 < pair["concentrated_variance_fraction"] < 2 / 3
+        assert pair["status"] == "ok"
+        row = batch(order).result()
+        assert row["status"] == "high_variance_share_from_concentrated_cells" and np.isfinite(
+            row["P_value"]
+        )
+        assert row["max_variance_cell_id"] == 2
+        assert row["max_concentrated_variance_cell_id"] == 0
+        assert row["n_concentrated_cells"] == 2 and row["n_variable_cells"] == 3
+        assert row["concentrated_variance_fraction"] == pytest.approx(
+            2 * row["max_concentrated_variance_fraction"]
+        )
+        assert row["max_concentrated_variance_fraction"] == pytest.approx(
+            batch([0]).result()["null_variance"] / row["null_variance"]
+        )
+        for split in range(4):
+            first = batch(order[:split])
+            first.merge(batch(order[split:]))
+            pd.testing.assert_series_equal(pd.Series(first.result()), pd.Series(row))
+
+    @pytest.mark.parametrize("test", [0, 1])
+    def test_singleton_mixture_keeps_small_background_after_merge(self, test):
+        from sonic.spherical._calibration import FixedCountSum, rejection_tail
+
+        n = 64
+        angle = np.arange(n) * (2 * np.pi / n)
+        cells = []
+        for perturbation in (1e-3, 1e-6):
+            x = np.column_stack([np.cos(angle), np.sin(angle)])
+            x[0] *= 1 + perturbation
+            kernel = SphericalKernel(x, origin=(0, 0), bandwidth=1.5)
+            q = spatial_q_test(np.eye(n), kernel, return_pval=False)
+            s = kernel._factor[q.argmax()]
+            parts = kernel._components(1, s, n - 1, -s if test else None)
+            cells.append((kernel, parts))
+
+        def batch(indices):
+            acc = FixedCountSum(test, population=True, return_pval=True)
+            for i in indices:
+                kernel, parts = cells[i]
+                acc.add(kernel, 1, n - 1, parts, cell_id=i)
+            return acc
+
+        leader, background = batch([0]), batch([1])
+        target = leader.result()["excess"] + background.result()["excess"]
+        expected = rejection_tail(
+            background._gamma_moments, test, mixture=leader._largest_cell.mixture
+        )(abs(target) if test else target)
+        assert 0 < expected < 0.05
+        for first, second in [(0, 1), (1, 0)]:
+            merged = batch([first])
+            merged.merge(batch([second]))
+            for acc in (merged, batch([first, second])):
+                assert acc.result()["P_value"] == pytest.approx(expected, rel=1e-5)
+
+    def test_fixed_count_merge_checks_settings_before_updating(self):
+        from sonic.spherical._calibration import FixedCountSum
+
+        acc = FixedCountSum(0, population=True, return_pval=False)
+        acc.note_degenerate_support()
+        empty = FixedCountSum(0, population=True, return_pval=False)
+        empty.merge(acc)
+        assert empty.result()["status"] == "degenerate_support"
+        for settings in [(1, True, False), (0, False, False), (0, True, True)]:
+            test, population, return_pval = settings
+            other = FixedCountSum(test, population=population, return_pval=return_pval)
+            with pytest.raises(ValueError, match="settings"):
+                acc.merge(other)
+        with pytest.raises(ValueError, match="itself"):
+            acc.merge(acc)
+        assert acc.result()["n_cells"] == 0
+
+    def test_fixed_count_checkpoint_round_trip(self):
+        import pickle
+
+        from sonic.spherical._calibration import FixedCountSum
+
+        rng = np.random.default_rng(54)
+        coords = 1 + 0.002 * rng.normal(size=(80, 2))
+        coords[:2] += [[16, 0], [-16, 0]]
+        kernel = SphericalKernel(coords, origin=(0, 0), bandwidth=1.5)
+        group = FixedCountSum(0, population=True, return_pval=True)
+        parts = kernel._components(2, kernel._factor[:2].sum(axis=0))
+        for cell_id in (0, 1):
+            group.add(kernel, 2, 78, parts, cell_id=cell_id)
+        row = group.result()
+        for save_legacy_state in (False, True):
+            if save_legacy_state:
+                del group._mixture_background
+            pd.testing.assert_series_equal(
+                pd.Series(pickle.loads(pickle.dumps(group)).result()), pd.Series(row)
+            )
+
+    def test_fixed_count_checkpoint_requires_every_initialized_attribute(self):
+        import pickle
+
+        from sonic.spherical._calibration import FixedCountSum
+
+        for field in vars(FixedCountSum(0, population=True, return_pval=True)):
+            summary = FixedCountSum(0, population=True, return_pval=True)
+            delattr(summary, field)
+            with pytest.raises(ValueError, match=rf"missing required attributes {field}\."):
+                pickle.loads(pickle.dumps(summary))
+
+    @pytest.mark.parametrize("legacy", ["grouped", "maxima_only", "missing_total", "unknown_count"])
+    def test_fixed_count_rejects_stale_checkpoints(self, legacy):
+        import pickle
+
+        from sonic.spherical._calibration import FixedCountSum
+
+        summary = FixedCountSum(0, population=True, return_pval=True)
+        state = vars(summary)
+        if legacy == "grouped":
+            state.clear()
+            state.update(grouped=True, test=0, return_pval=True)
+        elif legacy == "maxima_only":
+            del state["_max_concentrated_cell_id"]
+            state["_max_other_concentrated_variance"] = 0.0
+        elif legacy == "missing_total":
+            del state["_concentrated_variance"]
+        else:
+            # An earlier reader could re-save an incomplete count as NaN.
+            state["_n_concentrated_cells"] = np.nan
+        with pytest.raises(
+            ValueError, match=r"Stale FixedCountSum checkpoint.*Recompute this batch"
+        ):
+            pickle.loads(pickle.dumps(summary))

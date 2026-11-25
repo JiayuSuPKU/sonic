@@ -12,9 +12,30 @@ from scipy.special import jv, spherical_jn
 from spatialdata import SpatialData
 from spatialdata.models import PointsModel
 from spatialdata.transformations import Scale
+from threadpoolctl import threadpool_info
 
 from sonic.spherical import CellSpectrum, SphericalTransform, iter_basis_orders, iter_spatial_cells
+from sonic.spherical._parallel import ordered_batch_results
 from sonic.spherical.basis import sph_harm_y
+
+
+def _worker_thread_counts(_batch):
+    return {pool["filepath"]: pool["num_threads"] for pool in threadpool_info()}
+
+
+def test_spawned_batch_limits_native_threads(monkeypatch):
+    # A spawned process imports this test module when it unpickles the first batch.
+    for variable in (
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+    ):
+        monkeypatch.setenv(variable, "4")
+    (counts,) = ordered_batch_results(_worker_thread_counts, [None], n_jobs=2)
+    if not counts:
+        pytest.skip("No native thread pools visible to threadpoolctl")
+    assert set(counts.values()) == {1}, counts
 
 
 def cell(dimension=3, n=120, seed=3):
@@ -127,7 +148,7 @@ class TestSpatialDataReader:
         )
         np.testing.assert_allclose(measured.power, manual.power)
 
-    def test_oversized_cell_spills(self, tmp_path):
+    def test_cell_spanning_reader_blocks_stays_in_memory(self, tmp_path):
         n = 4100
         points = PointsModel.parse(
             pd.DataFrame(
@@ -150,7 +171,7 @@ class TestSpatialDataReader:
             feature_key="gene",
             origin_columns=["cx", "cy"],
             memory_budget_bytes=1 << 20,
-            scratch_dir=tmp_path,
+            scratch_dir=tmp_path / "unused",
         ):
             with pytest.raises(MemoryError):
                 cell.transform_input()
@@ -160,6 +181,18 @@ class TestSpatialDataReader:
                 np.concatenate([x[:, 0] for x, _ in chunks]), np.arange(n)
             )
         assert not list(tmp_path.iterdir())
+
+    def test_reader_budget_for_ordered_and_unordered_cells(self):
+        from sonic.spherical.data import _group_cell_rows
+
+        rows = [(0, b"abc"), (0, b"de"), (1, b"fgh")]
+        keys = ["a", "b"]
+        assert list(_group_cell_rows(rows, keys, True, 5)) == [(0, b"abcde"), (1, b"fgh")]
+        with pytest.raises(MemoryError, match="Cell 'a'.*5 bytes"):
+            list(_group_cell_rows(rows, keys, True, 4))
+        with pytest.raises(MemoryError, match="Cell 'b'.*8 bytes"):
+            list(_group_cell_rows(rows, keys, False, 7))
+        assert list(_group_cell_rows(rows, keys, False, 8)) == [(0, b"abcde"), (1, b"fgh")]
 
     @pytest.mark.parametrize("backed", [False, True])
     def test_explicit_columns_override_point_metadata(self, slide, backed, tmp_path):
@@ -394,10 +427,12 @@ class TestSphericalTransform:
                 consumed.append(i)
                 yield {**cell(2, seed=i), "cell_id": i}
 
-        result = transform(2).iter_transform(source())
-        assert next(result).cell_id == 0
-        assert consumed == [0]
-        result.close()
+        for n_jobs, expected_cells in [(1, 1), (2, 8)]:
+            consumed.clear()
+            result = transform(2).iter_transform(source(), n_jobs=n_jobs, batch_size=2)
+            assert next(result).cell_id == 0
+            result.close()
+            assert consumed == list(range(expected_cells))
 
     def test_parallel_matches_serial(self):
         model = transform(2)

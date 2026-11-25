@@ -1,6 +1,10 @@
 """Stream fixed-count spherical localization tests across segmented cells."""
 
+import sys
 import warnings
+from collections import Counter
+from contextlib import closing
+from functools import partial
 from itertools import combinations, product
 
 import numpy as np
@@ -15,8 +19,89 @@ from sonic.spherical._calibration import (
     HIGH_VARIANCE_SHARE_WARNING,
     FixedCountSum,
 )
+from sonic.spherical._parallel import ordered_batch_results
 from sonic.statistics import apply_bh_correction
-from sonic.utils import _iter_unique_feature_pairs, _require_integer
+from sonic.utils import (
+    _iter_unique_feature_pairs,
+    _parse_memory_budget,
+    _require_integer,
+    resolve_parallelism,
+)
+
+_DEFAULT_MEMORY_BUDGET = 64 << 20
+_BATCH_BYTES = 4 << 20
+_BATCH_CELLS = 32
+
+
+def _spherical_budget(value: int | str) -> int:
+    budget = _parse_memory_budget(value)
+    if budget < 1 << 20:
+        raise ValueError("memory_budget_bytes must be at least 1 MiB.")
+    return budget
+
+
+def _scoring_workspace(n_jobs, budget):
+    """Resolve workers, per-worker kernel bytes, and maximum packed rows per batch."""
+    if isinstance(n_jobs, str):
+        if n_jobs != "auto":
+            raise ValueError("n_jobs must be a positive integer, -1, or 'auto'")
+    elif _require_integer(n_jobs, "n_jobs", -1) == 0:
+        raise ValueError("n_jobs cannot be zero")
+    # Windows reserves three of its 64 wait handles for the process pool itself.
+    pool_limit = 61 if sys.platform == "win32" else None
+    jobs, _ = resolve_parallelism(
+        n_jobs,
+        backend="matrix",
+        n_tasks=pool_limit,
+        per_feat_bytes=min(_DEFAULT_MEMORY_BUDGET, budget),
+        budget_bytes=budget,
+    )
+    if jobs == 1:
+        return jobs, budget, 0
+    share = budget // jobs
+    # Reserve a quarter for two queued batches per worker and their transport copies.
+    batch_limit = share // 16
+    kernel_bytes = share - 4 * batch_limit
+    if kernel_bytes < 1 << 20:
+        raise MemoryError(
+            f"memory_budget_bytes={budget} leaves {kernel_bytes} kernel bytes per worker "
+            f"with n_jobs={jobs}; each kernel needs at least 1 MiB. Use fewer workers "
+            "or increase memory_budget_bytes."
+        )
+    return jobs, kernel_bytes, batch_limit
+
+
+def _freeze_names(batch):
+    # The reader appends to its shared dictionary as it advances. Snapshot it once
+    # per batch before the executor's feeder thread starts serializing the cells.
+    names = batch[-1]._names.copy()
+    for cell in batch:
+        cell._names = names
+    return batch
+
+
+def _cell_batches(cells, batch_limit):
+    target = min(_BATCH_BYTES, batch_limit)
+    batch = []
+    size = 0
+    for cell in cells:
+        nbytes = cell._rows.nbytes
+        if nbytes > batch_limit:
+            raise MemoryError(
+                f"Cell {cell.cell_id!r}: {len(cell)} transcripts require {nbytes} packed "
+                f"bytes, exceeding the parallel input allowance of {batch_limit} bytes. "
+                "Use fewer workers or increase memory_budget_bytes."
+            )
+        if batch and size + nbytes > target:
+            yield _freeze_names(batch)
+            batch, size = [], 0
+        batch.append(cell)
+        size += nbytes
+        if size >= target or len(batch) >= _BATCH_CELLS:
+            yield _freeze_names(batch)
+            batch, size = [], 0
+    if batch:
+        yield _freeze_names(batch)
 
 
 def _requested_feature_names(values):
@@ -79,9 +164,11 @@ class DetectorSpherical(Detector):
         Number of radial frequency points for numerical integration. With
         ``None``, each cell's kernel selects the number from its largest
         distance to the origin and the bandwidth.
-    memory_budget_bytes : int, default 67108864
-        Budget for work arrays, in bytes (default 64 MiB, minimum 1 MiB).
-        Total memory use can exceed this value.
+    memory_budget_bytes : int or str, default 67108864
+        Default scoring workspace across workers. Supply bytes or a size such as
+        ``"256 MiB"`` (minimum 1 MiB).
+        Also bounds the reader's buffered transcript rows. Input partitions,
+        metadata, transport overhead and results contribute to total process memory.
 
     Notes
     -----
@@ -105,9 +192,9 @@ class DetectorSpherical(Detector):
         bandwidth=1.5,
         order_weights=(0.50, 0.35, 0.15),
         quadrature_order=None,
-        memory_budget_bytes=64 << 20,
+        memory_budget_bytes: int | str = _DEFAULT_MEMORY_BUDGET,
     ):
-        budget = _require_integer(memory_budget_bytes, "memory_budget_bytes", 1 << 20)
+        budget = _spherical_budget(memory_budget_bytes)
         super().__init__(
             "spherical",
             bandwidth=bandwidth,
@@ -169,13 +256,12 @@ class DetectorSpherical(Detector):
             ``qv_key`` is set.
         cell_ordered : bool, default False
             Set to True if transcripts follow cell-table row order across all
-            batches. By default, the reader groups transcripts on disk.
-        memory_budget_bytes : int, optional
-            Reader workspace in bytes. Defaults to the detector's budget.
+            batches. The default buffers all selected transcript rows in memory.
+        memory_budget_bytes : int or str, optional
+            Optional lower limit for reader workspace within the effective call budget.
             In-memory input also needs space for one transcript partition.
         scratch_dir : str or pathlib.Path, optional
-            Parent directory for temporary files. Defaults to the system
-            temporary directory.
+            Accepted for compatibility. The reader groups cells in memory.
 
         Returns
         -------
@@ -184,7 +270,6 @@ class DetectorSpherical(Detector):
         """
         self._source = data
         self._reader = dict(reader_options)
-        self._reader.setdefault("memory_budget_bytes", self.kernel_params_["memory_budget_bytes"])
         if "cell_ids" in self._reader and self._reader["cell_ids"] is not None:
             self._reader["cell_ids"] = tuple(self._reader["cell_ids"])
         self._reader["annotations"] = tuple(self._reader.get("annotations", ()))
@@ -196,7 +281,16 @@ class DetectorSpherical(Detector):
         if not self._data_ready:
             raise RuntimeError("Call setup_data before computing spherical statistics")
 
-    def iter_statistics(self, *, features=(), pairs=(), groupby=None, return_pval=True):
+    def iter_statistics(
+        self,
+        *,
+        features=(),
+        pairs=(),
+        groupby=None,
+        return_pval=True,
+        n_jobs=1,
+        memory_budget_bytes: int | str | None = None,
+    ):
         """Yield Q and R results one cell or group at a time.
 
         Parameters
@@ -213,6 +307,13 @@ class DetectorSpherical(Detector):
         return_pval : bool, default True
             Include ``P_value`` and ``P_adj``. Apply the Benjamini-Hochberg
             correction separately for Q and R within each cell or group.
+        n_jobs : int or {"auto"}, default 1
+            Number of processes for complete-cell scoring. Use a positive integer,
+            -1 or "auto". Automatic selection accounts for CPUs and kernel workspace.
+        memory_budget_bytes : int or str, optional
+            Override the constructor workspace for this call (minimum 1 MiB).
+            One worker gets the full kernel budget. Multiple workers share it
+            equally and reserve a quarter of each share for input batches.
 
         Yields
         ------
@@ -230,6 +331,12 @@ class DetectorSpherical(Detector):
         after the reader has processed all cells.
         """
         self._require_setup()
+        budget = (
+            self.kernel_params_["memory_budget_bytes"]
+            if memory_budget_bytes is None
+            else _spherical_budget(memory_budget_bytes)
+        )
+        workspace = _scoring_workspace(n_jobs, budget)
         features = None if features is None else _requested_feature_names(features)
         pairs = list(_iter_unique_feature_pairs(pairs, normalize_pair=_requested_feature_names))
         if features == [] and not pairs:
@@ -242,29 +349,78 @@ class DetectorSpherical(Detector):
                 "dominant_singleton": DOMINANT_SINGLETON_WARNING,
             }
         )
-        for frame in self._frames(features, pairs, groupby, return_pval):
-            if return_pval and pending_warnings and not frame.empty:
-                for status in frame.status.unique():
-                    message = pending_warnings.pop(status, None)
-                    if message is not None:
-                        warnings.warn(message, RuntimeWarning, stacklevel=2)
-            yield frame
+        with closing(
+            self._frames(features, pairs, groupby, return_pval, budget, workspace)
+        ) as frames:
+            for frame in frames:
+                if return_pval and pending_warnings and not frame.empty:
+                    for status in frame.status.unique():
+                        message = pending_warnings.pop(status, None)
+                        if message is not None:
+                            warnings.warn(message, RuntimeWarning, stacklevel=2)
+                yield frame
 
-    def _frames(self, features, pairs, groupby, return_pval):
+    def _frames(self, features, pairs, groupby, return_pval, budget, workspace):
         """Yield one frame per cell, or per annotation group when ``groupby`` is set.
 
         With ``return_pval=True``, apply Benjamini-Hochberg FDR correction within
         each frame, separately across genes for Q and across gene pairs for R.
         Only finite p-values enter each correction.
         """
+        jobs, kernel_bytes, batch_limit = workspace
         options = dict(self._reader)
+        reader_limit = _spherical_budget(options.get("memory_budget_bytes", budget))
+        options["memory_budget_bytes"] = min(reader_limit, budget)
+        kernel_params = dict(self.kernel_params_, memory_budget_bytes=kernel_bytes)
         if groupby is not None:
             options["annotations"] = tuple(dict.fromkeys((*options["annotations"], groupby)))
         settings = self._settings(groupby)
-        aggregate = groupby is not None
         grouped = {}
-        group_sizes = {}
-        for cell in iter_spatial_cells(self._source, **options):
+        group_sizes = Counter()
+        with closing(iter_spatial_cells(self._source, **options)) as cells:
+            if jobs == 1:
+                yield from self._score_cells(
+                    kernel_params,
+                    cells,
+                    features,
+                    pairs,
+                    settings,
+                    return_pval,
+                    grouped,
+                    group_sizes,
+                )
+            else:
+                # Ship only kernel settings and the panel. SpatialData stays in the reader.
+                score = partial(_score_batch, kernel_params, features, pairs, settings, return_pval)
+                with (
+                    closing(_cell_batches(cells, batch_limit)) as batches,
+                    closing(ordered_batch_results(score, batches, jobs)) as results,
+                ):
+                    for frames, partial_states, sizes in results:
+                        yield from frames
+                        group_sizes.update(sizes)
+                        for group, states in partial_states.items():
+                            totals = grouped.setdefault(group, {})
+                            for key, state in states.items():
+                                if key in totals:
+                                    totals[key].merge(state)
+                                else:
+                                    totals[key] = state
+        for group, states in grouped.items():
+            yield _spherical_result_frame(
+                self._rows(states, None, group, group_sizes[group]),
+                return_pval,
+                settings,
+            )
+
+    @classmethod
+    def _score_cells(
+        cls, kernel_params, cells, features, pairs, settings, return_pval, grouped, group_sizes
+    ):
+        """Stream cell frames or update group accumulators using one kernel per cell."""
+        groupby = settings["groupby"]
+        aggregate = groupby is not None
+        for cell in cells:
             group = cell.cell_id if groupby is None else cell.annotations[groupby]
             if pd.isna(group):
                 raise ValueError(f"Missing group annotation {groupby!r} for cell {cell.cell_id!r}")
@@ -272,26 +428,22 @@ class DetectorSpherical(Detector):
             # states[key] is a FixedCountSum for one Q or R test, keyed by (gene, None) or (gene, partner).
             states = grouped.setdefault(group, {}) if aggregate else {}
             if aggregate:
-                group_sizes[group] = group_sizes.get(group, 0) + 1
+                group_sizes[group] += 1
             counts = cell.feature_counts()
             tests = [(g, None) for g in (counts.index if features is None else features)] + pairs
             # Compute the cell's Q or R tests as well as useful diagnostics.
-            diagnostic = self._add_cell(cell, counts, tests, states, aggregate, return_pval)
+            diagnostic = cls._add_cell(
+                kernel_params, cell, counts, tests, states, aggregate, return_pval
+            )
             if not aggregate:
                 # Expand each accumulator into one row per test.
-                rows = self._rows(states, cell.cell_id, None, 1)
+                rows = cls._rows(states, cell.cell_id, None, 1)
                 for row in rows:
                     row.update(diagnostic)
                     row["n_molecules"] = len(cell)
                     row["count_1"] = int(counts.get(row["Feature_1"], 0))
                     row["count_2"] = int(counts.get(row["Feature_2"], 0))
                 yield _spherical_result_frame(rows, return_pval, settings)
-        for group, states in grouped.items():
-            yield _spherical_result_frame(
-                self._rows(states, None, group, group_sizes[group]),
-                return_pval,
-                settings,
-            )
 
     def _settings(self, groupby):
         return {
@@ -303,7 +455,8 @@ class DetectorSpherical(Detector):
             "groupby": groupby,
         }
 
-    def _add_cell(self, cell, counts, tests, states, population, return_pval):
+    @staticmethod
+    def _add_cell(kernel_params, cell, counts, tests, states, population, return_pval):
         """Add one cell's Q and R scores and fixed-count null moments to ``states``.
 
         The ``states`` dictionary maps ``(gene, None)`` for Q and ``(gene, partner)``
@@ -315,7 +468,7 @@ class DetectorSpherical(Detector):
                 kernel = SphericalKernel(
                     cell.coordinates,
                     origin=cell.origin,
-                    **self.kernel_params_,
+                    **kernel_params,
                 )
             except DegenerateSupport:
                 kernel = None
@@ -400,7 +553,15 @@ class DetectorSpherical(Detector):
             out = out.drop(columns="Feature_2").rename(columns={"Feature_1": "Feature"})
         return out
 
-    def compute_qstat(self, features=None, *, groupby=None, return_pval=True):
+    def compute_qstat(
+        self,
+        features=None,
+        *,
+        groupby=None,
+        return_pval=True,
+        n_jobs=1,
+        memory_budget_bytes: int | str | None = None,
+    ):
         """Test each gene for spatial localization within cells.
 
         Parameters
@@ -413,6 +574,13 @@ class DetectorSpherical(Detector):
         return_pval : bool, default True
             Include the upper-tail ``P_value`` and its Benjamini-Hochberg
             adjustment (``P_adj``) across genes within each cell or group.
+        n_jobs : int or {"auto"}, default 1
+            Number of processes for complete-cell scoring. Use a positive integer,
+            -1 or "auto". Automatic selection accounts for CPUs and kernel workspace.
+        memory_budget_bytes : int or str, optional
+            Override the constructor workspace for this call (minimum 1 MiB).
+            One worker gets the full kernel budget. Multiple workers share it
+            equally and reserve a quarter of each share for input batches.
 
         Returns
         -------
@@ -427,6 +595,8 @@ class DetectorSpherical(Detector):
             features=features,
             groupby=groupby,
             return_pval=return_pval,
+            n_jobs=n_jobs,
+            memory_budget_bytes=memory_budget_bytes,
         )
 
     def compute_rstat(
@@ -437,6 +607,8 @@ class DetectorSpherical(Detector):
         pairs=None,
         groupby=None,
         return_pval=True,
+        n_jobs=1,
+        memory_budget_bytes: int | str | None = None,
     ):
         """Test whether two genes have related spatial patterns within cells.
 
@@ -457,6 +629,13 @@ class DetectorSpherical(Detector):
         return_pval : bool, default True
             Include the two-sided ``P_value`` and its Benjamini-Hochberg
             adjustment (``P_adj``) across pairs within each cell or group.
+        n_jobs : int or {"auto"}, default 1
+            Number of processes for complete-cell scoring. Use a positive integer,
+            -1 or "auto". Automatic selection accounts for CPUs and kernel workspace.
+        memory_budget_bytes : int or str, optional
+            Override the constructor workspace for this call (minimum 1 MiB).
+            One worker gets the full kernel budget. Multiple workers share it
+            equally and reserve a quarter of each share for input batches.
 
         Returns
         -------
@@ -486,4 +665,22 @@ class DetectorSpherical(Detector):
             pairs=pairs,
             groupby=groupby,
             return_pval=return_pval,
+            n_jobs=n_jobs,
+            memory_budget_bytes=memory_budget_bytes,
         )
+
+
+def _score_batch(kernel_params, features, pairs, settings, return_pval, cells):
+    groups, sizes = {}, Counter()
+    try:
+        frames = list(
+            DetectorSpherical._score_cells(
+                kernel_params, cells, features, pairs, settings, return_pval, groups, sizes
+            )
+        )
+    except MemoryError as exc:
+        raise MemoryError(
+            f"{exc} The reported kernel allowance and minimum are per worker. "
+            "Use fewer workers or increase the total memory_budget_bytes."
+        ) from exc
+    return frames, groups, sizes

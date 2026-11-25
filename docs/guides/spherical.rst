@@ -233,21 +233,48 @@ and yields the group frames after reading all cells.
        for i, frame in enumerate(detector.iter_statistics(features=genes, pairs=pairs)):
            frame.to_csv(output, index=False, header=(i == 0))
 
-A local Zarr path lets the reader load transcript columns in batches. By
-default it regroups cells on temporary disk. Set ``scratch_dir`` to select the
-location. Use ``cell_ordered=True`` only when transcripts follow cell-table
-row order across all batches. In-memory SpatialData also needs space for its
-largest source partition.
+Pass ``n_jobs=4`` to ``iter_statistics``, ``compute_qstat`` or
+``compute_rstat`` to score complete cells in worker processes.
+Frames follow serial order. Group p-values and BH adjustments are computed
+after the parent merges all contributing batches.
+
+Set ``memory_budget_bytes`` on the detector to set its default workspace
+(64 MiB, minimum 1 MiB). Supply an integer byte count or a size string.
+For example, ``"256 MB"`` uses decimal units and ``"256 MiB"`` uses binary units.
+Pass the same keyword to a statistics method to override it for that call::
+
+   detector.compute_qstat(genes, n_jobs=4, memory_budget_bytes="256 MiB")
+
+With one worker the kernel gets the full budget. With multiple workers,
+the budget is divided equally among them. Three quarters of each share goes
+to the kernel. The remainder allows for two queued input batches per worker
+and their transport copies. In the example, each worker gets 48 MiB for
+scoring and each batch can hold up to 4 MiB of packed rows. A cell larger
+than the usual 4 MiB batching target travels alone if it fits its allowance.
+A cell exceeding that allowance raises ``MemoryError`` before submission.
+Use fewer workers to give each cell more workspace. Automatic concurrency
+(``"auto"`` or ``-1``) targets 64 MiB per worker, subject to CPU and platform
+limits. Guard process-pool calls with ``if __name__ == "__main__":`` in scripts.
+
+The reader also uses the effective call budget as its packed-row limit.
+A smaller ``setup_data(memory_budget_bytes=...)`` can further restrict the reader.
+Use ``cell_ordered=True`` when transcripts follow cell-table order across all
+input partitions. The reader then buffers one cell at a time. Unordered
+input requires enough space for all retained rows before the first cell can be
+scored. Both paths raise ``MemoryError`` on overflow and keep rows in memory.
+A local Zarr path streams transcript columns in batches. In-memory SpatialData
+also needs space for its largest source partition.
 
 The detector keeps a molecule-by-feature matrix for one cell in RAM. Only
 degrees with positive weights occupy columns. For a radial-only analysis, set
 ``order_weights=(1, 0, 0)`` when constructing the detector.
-``memory_budget_bytes`` on ``DetectorSpherical`` (default 64 MiB) limits
-its main work arrays. The matrix may use half the budget, the feature Gram
+Each kernel limits its main work arrays. The matrix may use half its
+allowance, the feature Gram
 matrix one third when needed, and the detector's per-gene sums one quarter.
 Each limit applies to an individual allocation. A ``MemoryError`` identifies
-the cell and the minimum budget for that allocation. Inputs, reader buffers
-and collected results also consume memory. The automatic radial quadrature
+the cell and the minimum kernel allowance for that allocation. Reader buffers
+can coexist with worker allocations. Metadata, process overhead, input partitions
+and collected results also contribute to peak RSS. The automatic radial quadrature
 uses :math:`\max(32,\lceil 4r_{\max}/h + 12\rceil)` points for maximum
 radius :math:`r_{\max}` and bandwidth :math:`h`. To check numerical convergence
 on selected cells, rerun with twice the reported ``quadrature_order``.

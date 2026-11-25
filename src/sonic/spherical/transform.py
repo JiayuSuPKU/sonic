@@ -8,17 +8,17 @@ resulting ``CellSpectrum``. Use ``iter_transform`` to apply the same settings to
 
 from __future__ import annotations
 
-import itertools
-import multiprocessing
-from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
+from itertools import islice
 
 import finufft
 import numpy as np
 import pandas as pd
 from threadpoolctl import threadpool_limits
 
+from sonic.spherical._parallel import ordered_batch_results
 from sonic.spherical.basis import (
     _angular_basis,
     _mode_indices,
@@ -650,19 +650,12 @@ class SphericalTransform:
                 yield self.transform(**cell)
             return
         source = iter(cells)
-        with ProcessPoolExecutor(
-            max_workers=n_jobs, mp_context=multiprocessing.get_context("spawn")
-        ) as pool:
-            pending = deque()
-            while True:
-                while len(pending) < 2 * n_jobs:
-                    batch = list(itertools.islice(source, batch_size))
-                    if not batch:
-                        break
-                    pending.append(pool.submit(_transform_batch, self, batch))
-                if not pending:
-                    break
-                yield from pending.popleft().result()
+        batches = iter(lambda: list(islice(source, batch_size)), [])
+        with closing(
+            ordered_batch_results(partial(_transform_batch, self), batches, n_jobs)
+        ) as results:
+            for spectra in results:
+                yield from spectra
 
 
 def _transform_batch(transform, batch):

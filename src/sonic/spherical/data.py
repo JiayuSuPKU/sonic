@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
-import sqlite3
-import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,10 +14,8 @@ import pandas as pd
 class TranscriptCell:
     """Hold the transcripts and origin for one segmented cell.
 
-    Read the transcripts before you request the next cell from the iterator.
-    The reader can store a large cell in a temporary file. It closes that file
-    when you request the next cell or close the iterator. To keep coordinates
-    for later use, copy the rows you need.
+    Each cell owns its packed transcript rows in memory. Feature indices refer
+    to a shared list of names that grows as the reader encounters new genes.
 
     Attributes
     ----------
@@ -39,7 +34,6 @@ class TranscriptCell:
     _rows : numpy.ndarray
         Private storage with one row per transcript. The ``xyz`` field holds its
         coordinates. The ``gene`` field holds an integer index into ``_names``.
-        The reader can map these rows to a temporary file for a large cell.
     _names : list
         Private list of feature names shared across cells from this reader.
         Each integer code in ``_rows["gene"]`` selects one name from this list.
@@ -173,28 +167,30 @@ def _iter_cell_fragments(  # noqa: C901
             yield int(cell_indices[start]), data[start:stop].tobytes()
 
 
-def _sort_fragments_on_disk(fragments, root, budget):
-    """Sort fragments by cell on disk. Keep the input order within each cell."""
-    connection = sqlite3.connect(root / "cells.sqlite")
-    try:
-        connection.execute("pragma journal_mode=off")
-        connection.execute("pragma synchronous=off")
-        connection.execute("pragma temp_store=file")
-        connection.execute(f"pragma cache_size=-{max(32, budget // 8192)}")
-        connection.execute(
-            "create table cells(c integer, seq integer, rows blob, primary key(c,seq)) without rowid"
-        )
-        connection.executemany(
-            "insert into cells values(?,?,?)",
-            (
-                (cell_index, sequence, payload)
-                for sequence, (cell_index, payload) in enumerate(fragments)
-            ),
-        )
-        connection.commit()
-        yield from connection.execute("select c, rows from cells order by c,seq")
-    finally:
-        connection.close()
+def _group_cell_rows(fragments, keys, cell_ordered, budget):
+    """Keep one ordered cell, or all unordered rows, within the reader allowance."""
+    buffers = {}
+    buffered_bytes = 0
+    previous = None
+    for index, payload in fragments:
+        if cell_ordered and previous is not None and index != previous:
+            if index < previous:
+                raise ValueError("Cells cross ordered batches out of order; use cell_ordered=False")
+            yield previous, buffers.pop(previous)
+            buffered_bytes = 0
+        previous = index
+        buffered_bytes += len(payload)
+        if buffered_bytes > budget:
+            hint = "" if cell_ordered else " Use cell_ordered=True for cell-table-ordered input."
+            raise MemoryError(
+                f"Cell {keys[index]!r}: buffering transcript rows requires at least "
+                f"{buffered_bytes} bytes; reader memory_budget_bytes is {budget}.{hint}"
+            )
+        if index not in buffers:
+            buffers[index] = bytearray()
+        buffers[index].extend(payload)
+    for index in sorted(buffers):
+        yield index, buffers.pop(index)
 
 
 def _read_cell_table(source, table_key, columns):
@@ -249,9 +245,11 @@ def iter_spatial_cells(  # noqa: C901
     Set ``valid_origin_key`` to skip cells whose origin flag is false or missing.
 
     Set ``cell_ordered=True`` if the transcripts follow the row order of the cell table
-    across all input batches. Otherwise, the reader groups transcripts on local disk.
+    across all input batches to buffer one cell at a time. Otherwise, the reader
+    groups all selected rows in memory. Exceeding the packed-row budget raises
+    MemoryError. The legacy scratch_dir argument is accepted and has no effect.
 
-    ``memory_budget_bytes`` controls the reader's block size. A Zarr store supplies
+    ``memory_budget_bytes`` also controls the reader's input block size. A Zarr store supplies
     rows in batches. An in-memory SpatialData object must also fit one Dask partition.
     Allow extra memory for input data, cell and feature metadata, decoder buffers,
     and results you keep.
@@ -331,62 +329,18 @@ def iter_spatial_cells(  # noqa: C901
         feature_names,
         requested,
     )
-    with tempfile.TemporaryDirectory(dir=scratch_dir, prefix="sonic-cells-") as directory:
-        root = Path(directory)
-        # A cell can span batches. For unordered input, sort fragments on disk
-        # so that all fragments for the same cell are adjacent.
-        ordered_fragments = (
-            fragments
-            if cell_ordered
-            else _sort_fragments_on_disk(fragments, root, memory_budget_bytes)
+    if valid_origins is not None:
+        fragments = ((index, rows) for index, rows in fragments if valid_origins[index])
+    for cell_index, rows in _group_cell_rows(fragments, keys, cell_ordered, memory_budget_bytes):
+        origin = origins[cell_index]
+        if not np.isfinite(origin).all():
+            raise ValueError(f"Invalid origin for cell {keys[cell_index]}")
+        yield TranscriptCell(
+            keys[cell_index],
+            origin,
+            origin_kind,
+            {name: values[cell_index] for name, values in groups.items()},
+            np.frombuffer(rows, dtype=dtype),
+            feature_names,
+            block_rows,
         )
-        previous_cell_index = -1
-        for cell_index, group in itertools.groupby(
-            ordered_fragments, key=lambda fragment: fragment[0]
-        ):
-            # A repeated or decreasing table index here means the input order was incorrect.
-            if cell_index <= previous_cell_index:
-                raise ValueError("Cells cross ordered batches out of order; use cell_ordered=False")
-            previous_cell_index = cell_index
-            # Skip cells that the table flags. For each remaining cell, require a finite origin.
-            if valid_origins is not None and not valid_origins[cell_index]:
-                continue
-            origin = origins[cell_index]
-            if not np.isfinite(origin).all():
-                raise ValueError(f"Invalid origin for cell {keys[cell_index]}")
-            row_buffer = bytearray()
-            cell_file = None
-            try:
-                for _, payload in group:
-                    # When a cell outgrows one block, move its buffered rows to disk.
-                    # Append the rest of this cell to the same file.
-                    if (
-                        cell_file is None
-                        and len(row_buffer) + len(payload) > block_rows * dtype.itemsize
-                    ):
-                        cell_file = tempfile.TemporaryFile(dir=root)
-                        cell_file.write(row_buffer)
-                        row_buffer.clear()
-                    if cell_file is None:
-                        row_buffer.extend(payload)
-                    else:
-                        cell_file.write(payload)
-                # Expose the rows as an array. A memory map lets the caller read a large cell in blocks.
-                if cell_file is None:
-                    data = np.frombuffer(row_buffer, dtype=dtype)
-                else:
-                    cell_file.flush()
-                    data = np.memmap(cell_file, mode="r", dtype=dtype)
-                # Yield one complete cell. Keep its temporary file open while the caller reads it.
-                yield TranscriptCell(
-                    keys[cell_index],
-                    origin,
-                    origin_kind,
-                    {name: values[cell_index] for name, values in groups.items()},
-                    data,
-                    feature_names,
-                    block_rows,
-                )
-            finally:
-                if cell_file is not None:
-                    cell_file.close()

@@ -13,6 +13,7 @@ from spatialdata import SpatialData
 from spatialdata.models import PointsModel
 
 from sonic import Detector, DetectorSpherical, SphericalKernel, spatial_q_test, spatial_r_test
+from sonic.detectors import spherical
 
 
 def dense(x, h, q, weights=(0.5, 0.35, 0.15)):
@@ -227,6 +228,151 @@ class TestSphericalKernel:
 
 
 class TestDetectorSpherical:
+    @pytest.mark.parametrize("groupby", [None, "type"])
+    def test_complete_cell_batches_match_serial(self, tmp_path, monkeypatch, groupby):
+        monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
+        monkeypatch.setattr(spherical, "_BATCH_BYTES", 8192)
+        rng = np.random.default_rng(1262)
+        small = rng.normal(size=(37, 3))
+        big = rng.normal(size=(2900, 3))
+        labels = np.resize(["B", "A", "background"], len(small))
+        # The middle cell crosses both reader blocks and the on-disk partition boundary.
+        slide = make_slide(
+            [
+                (small, labels, "z"),
+                (big, np.resize(["A", "C"], len(big)), "a"),
+                (small, labels, "z"),
+            ]
+        )
+        path = tmp_path / "slide.zarr"
+        slide.write(path)
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        det = DetectorSpherical(quadrature_order=5).setup_data(
+            path, dimension=3, cell_ordered=True, scratch_dir=scratch, memory_budget_bytes=1 << 20
+        )
+        kw = {"features": None, "pairs": [("A", "B"), ("C", "missing")], "groupby": groupby}
+        serial = list(det.iter_statistics(**kw))
+        batches = list(det.iter_statistics(**kw, n_jobs=2))
+        for want, got in zip(serial, batches, strict=True):
+            pd.testing.assert_frame_equal(want, got, rtol=1e-12, atol=1e-13)
+            assert want.attrs == got.attrs
+        if groupby:
+            assert [f.group.iloc[0] for f in batches] == ["z", "a"]
+            assert batches[0].max_variance_cell_id.dropna().unique().tolist() == ["0"]
+        else:
+            assert [f.cell_id.iloc[0] for f in batches] == ["0", "1", "2"]
+            assert batches[1].n_molecules.eq(len(big)).all()
+        assert not list(scratch.iterdir())
+
+    def test_parallel_collection_and_early_close(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(spherical, "_BATCH_BYTES", 100)
+        x = np.random.default_rng(885).normal(size=(24, 2))
+        data = make_slide([(x, np.resize(["Z", "A", "B"], len(x)), "t")] * 6)
+        det = DetectorSpherical(quadrature_order=4).setup_data(data, scratch_dir=tmp_path)
+        for method, panel in [
+            (det.compute_rstat, {"pairs": [("A", "Z")]}),
+            (det.compute_qstat, {"features": ["B", "absent"]}),
+        ]:
+            kw = {**panel, "return_pval": False, "groupby": "type"}
+            pd.testing.assert_frame_equal(method(**kw), method(**kw, n_jobs=2))
+
+        read = []
+        reader = spherical.iter_spatial_cells
+
+        def tracked_cells(*args, **kwargs):
+            for cell in reader(*args, **kwargs):
+                read.append(cell.cell_id)
+                yield cell
+
+        monkeypatch.setattr(spherical, "iter_spatial_cells", tracked_cells)
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
+        stream = det.iter_statistics(features=["A"], n_jobs=2)
+        assert next(stream).cell_id.iloc[0] == "0"
+        assert read == ["0", "1", "2", "3"]
+
+        stream.close()
+        assert not list(tmp_path.iterdir())
+
+    def test_parallel_worker_memory_error(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
+        x = np.random.default_rng(23).normal(size=(800, 2))
+        data = make_slide([(x, np.resize(["A", "other"], len(x)), "t")] * 3)
+        det = DetectorSpherical(memory_budget_bytes=4 << 20).setup_data(
+            data, scratch_dir=tmp_path / "unused"
+        )
+        with pytest.raises(MemoryError, match="Cell '0': Feature matrix"):
+            list(det.iter_statistics(features="A", n_jobs=2))
+        assert not list(tmp_path.iterdir())
+
+    def test_spherical_workspace_limits(self, monkeypatch):
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 8)
+        for value in ["auto", -1]:
+            assert spherical._scoring_workspace(value, 64 << 20) == (1, 64 << 20, 0)
+            assert spherical._scoring_workspace(value, 128 << 20) == (2, 48 << 20, 4 << 20)
+        assert spherical._scoring_workspace(np.int64(15), 512 << 20)[0] == 8
+        with pytest.raises(MemoryError, match="fewer workers"):
+            spherical._scoring_workspace(2, 1 << 20)
+        for invalid in [0, -2, True, 1.2, "2", "all"]:
+            with pytest.raises(ValueError, match="n_jobs"):
+                spherical._scoring_workspace(invalid, 64 << 20)
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 128)
+        monkeypatch.setattr("sonic.detectors.spherical.sys.platform", "win32")
+        assert spherical._scoring_workspace(100, 128 << 20)[0] == 61
+
+    @pytest.mark.parametrize("n_jobs", [1, 2])
+    @pytest.mark.parametrize("test", ["Q", "R"])
+    def test_call_budget_overrides_constructor(self, test, n_jobs, tmp_path, monkeypatch):
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
+        x = np.random.default_rng(27).normal(size=(800, 2))
+        data = make_slide([(x, np.resize(["A", "B"], len(x)), "t")])
+        det = DetectorSpherical(memory_budget_bytes="1 MiB").setup_data(
+            data, cell_ordered=True, scratch_dir=tmp_path / "unused"
+        )
+        compute = det.compute_qstat if test == "Q" else det.compute_rstat
+        panel = ["A"] if test == "Q" else ["A", "B"]
+        reference = compute(panel, memory_budget_bytes=8 << 20)
+        actual = compute(panel, memory_budget_bytes="8 mib", n_jobs=n_jobs)
+        pd.testing.assert_frame_equal(actual, reference)
+        with pytest.raises(MemoryError, match="Cell '0'"):
+            compute(panel)
+        with pytest.raises(ValueError, match="memory_budget_bytes"):
+            compute(panel, memory_budget_bytes=0)
+        assert not list(tmp_path.iterdir())
+
+    def test_budget_size_units_and_minimum(self):
+        det = DetectorSpherical(memory_budget_bytes="1.5 MB").setup_data(None)
+        assert det.kernel_params_["memory_budget_bytes"] == 1_500_000
+        for invalid in ("1 MB", "8 megas"):
+            with pytest.raises(ValueError, match="memory_budget_bytes"):
+                DetectorSpherical(memory_budget_bytes=invalid)
+            with pytest.raises(ValueError, match="memory_budget_bytes"):
+                next(det.iter_statistics(features=["A"], memory_budget_bytes=invalid))
+
+    def test_call_budget_bounds_unordered_reader(self):
+        x = np.random.default_rng(412).normal(size=(27000, 2))
+        data = make_slide([(x, np.resize(["A", "B"], len(x)), "t")] * 2)
+        det = DetectorSpherical(
+            order_weights=(1, 0, 0), quadrature_order=1, memory_budget_bytes=2 << 20
+        ).setup_data(data)
+        with pytest.raises(MemoryError, match="buffering transcript rows.*1048576"):
+            det.compute_qstat(["A"], memory_budget_bytes=1 << 20)
+        baseline = det.compute_qstat(["A"], return_pval=False)
+        det.setup_data(data, cell_ordered=True)
+        ordered = det.compute_qstat(["A"], return_pval=False, memory_budget_bytes=1 << 20)
+        pd.testing.assert_frame_equal(ordered, baseline)
+        det.setup_data(data, memory_budget_bytes="1024 KiB")
+        with pytest.raises(MemoryError, match="reader memory_budget_bytes is 1048576"):
+            det.compute_qstat(["A"], memory_budget_bytes=4 << 20)
+
+    def test_oversized_parallel_input_fails_before_submission(self, monkeypatch):
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
+        x = np.random.default_rng(27).normal(size=(7000, 2))
+        data = make_slide([(x, np.resize(["A", "B"], len(x)), "t")])
+        det = DetectorSpherical().setup_data(data, cell_ordered=True)
+        with pytest.raises(MemoryError, match="7000 transcripts require 140000 packed bytes"):
+            det.compute_qstat(["A"], n_jobs=2, memory_budget_bytes=4 << 20)
+
     @pytest.mark.parametrize(
         ("pairs", "message"),
         [
@@ -658,7 +804,10 @@ class TestFixedCountCalibration:
         assert not _large_variance_share(np.nextafter(cutoff, 1), m)
         assert _large_variance_share(cutoff + 1e-8, m)
 
-    def test_grouped_singleton_uses_analytical_tail_and_size_aware_flag(self):
+    @pytest.mark.parametrize("n_jobs", [1, 2])
+    def test_grouped_singleton_uses_analytical_tail_and_size_aware_flag(self, n_jobs, monkeypatch):
+        monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
+
         from sonic.spherical._calibration import cell_model, signed_tail
 
         n = 64
@@ -673,7 +822,7 @@ class TestFixedCountCalibration:
         detector = DetectorSpherical().setup_data(make_slide(cells))
         options = {"features": ["A"], "pairs": [("A", "B")], "groupby": "type"}
         with pytest.warns(RuntimeWarning, match="singleton label") as caught:
-            rows = pd.concat(detector.iter_statistics(**options)).set_index("group")
+            rows = pd.concat(detector.iter_statistics(**options, n_jobs=n_jobs)).set_index("group")
         assert len(caught) == 1
         assert rows.loc["single"].calibration.eq("exact").all()
         assert not rows.loc["single"].dominant_singleton.any()
@@ -700,9 +849,9 @@ class TestFixedCountCalibration:
             assert row.P_value == pytest.approx(expected)
             assert row.P_adj == pytest.approx(expected)
 
-        scores = pd.concat(detector.iter_statistics(**options, return_pval=False)).set_index(
-            "group"
-        )
+        scores = pd.concat(
+            detector.iter_statistics(**options, return_pval=False, n_jobs=n_jobs)
+        ).set_index("group")
         np.testing.assert_array_equal(scores.dominant_singleton, rows.dominant_singleton)
 
     def test_fixed_count_merge_checks_settings_before_updating(self):

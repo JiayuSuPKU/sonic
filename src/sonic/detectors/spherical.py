@@ -35,13 +35,6 @@ _BATCH_BYTES = 4 << 20
 _BATCH_CELLS = 32
 
 
-def _spherical_budget(value: int | str) -> int:
-    budget = _parse_memory_budget(value)
-    if budget < 1 << 20:
-        raise ValueError("memory_budget_bytes must be at least 1 MiB.")
-    return budget
-
-
 def _scoring_workspace(n_jobs, budget):
     """Resolve workers, per-worker kernel bytes, and maximum packed rows per batch."""
     if isinstance(n_jobs, str):
@@ -126,7 +119,7 @@ def _scoring_inputs(cells, workspace, budget, *, automatic):
         jobs, kernel_bytes, batch_limit = _scoring_workspace(len(first), budget)
     if kernel_bytes < 1 << 20:
         raise MemoryError(
-            f"memory_budget_bytes={budget} leaves {kernel_bytes} kernel bytes per worker "
+            f"memory_budget_bytes={budget} bytes leaves {kernel_bytes} kernel bytes per worker "
             f"with n_jobs={jobs}; each kernel needs at least 1 MiB. Use fewer workers "
             "or increase memory_budget_bytes."
         )
@@ -224,7 +217,7 @@ class DetectorSpherical(Detector):
         quadrature_order=None,
         memory_budget_bytes: int | str = _DEFAULT_CHUNK_BUDGET,
     ):
-        budget = _spherical_budget(memory_budget_bytes)
+        budget = _parse_memory_budget(memory_budget_bytes, minimum_bytes=1 << 20)
         super().__init__(
             "spherical",
             bandwidth=bandwidth,
@@ -364,7 +357,7 @@ class DetectorSpherical(Detector):
         budget = (
             self.kernel_params_["memory_budget_bytes"]
             if memory_budget_bytes is None
-            else _spherical_budget(memory_budget_bytes)
+            else _parse_memory_budget(memory_budget_bytes, minimum_bytes=1 << 20)
         )
         workspace = _scoring_workspace(n_jobs, budget)
         features = None if features is None else _requested_feature_names(features)
@@ -406,7 +399,9 @@ class DetectorSpherical(Detector):
         Only finite p-values enter each correction.
         """
         options = dict(self._reader)
-        reader_limit = _spherical_budget(options.get("memory_budget_bytes", budget))
+        reader_limit = _parse_memory_budget(
+            options.get("memory_budget_bytes", budget), minimum_bytes=1 << 20
+        )
         options["memory_budget_bytes"] = min(reader_limit, budget)
         if groupby is not None:
             options["annotations"] = tuple(dict.fromkeys((*options["annotations"], groupby)))

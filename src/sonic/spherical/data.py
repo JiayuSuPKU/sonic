@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from sonic.utils import _parse_memory_budget
+
 
 @dataclass
 class TranscriptCell:
@@ -184,7 +186,7 @@ def _group_cell_rows(fragments, keys, cell_ordered, budget):
             hint = "" if cell_ordered else " Use cell_ordered=True for cell-table-ordered input."
             raise MemoryError(
                 f"Cell {keys[index]!r}: buffering transcript rows requires at least "
-                f"{buffered_bytes} bytes; reader memory_budget_bytes is {budget}.{hint}"
+                f"{buffered_bytes} bytes; reader memory_budget_bytes is {budget} bytes.{hint}"
             )
         if index not in buffers:
             buffers[index] = bytearray()
@@ -229,7 +231,7 @@ def iter_spatial_cells(  # noqa: C901
     min_qv=20,
     valid_origin_key=None,
     cell_ordered=False,
-    memory_budget_bytes=256 << 20,
+    memory_budget_bytes: int | str = 256 << 20,
     scratch_dir=None,
 ) -> Iterator[TranscriptCell]:
     """Yield one segmented cell at a time from SpatialData or a local Zarr store.
@@ -249,8 +251,9 @@ def iter_spatial_cells(  # noqa: C901
     groups all selected rows in memory. Exceeding the packed-row budget raises
     MemoryError. The legacy scratch_dir argument is accepted and has no effect.
 
-    ``memory_budget_bytes`` also controls the reader's input block size. A Zarr store supplies
-    rows in batches. An in-memory SpatialData object must also fit one Dask partition.
+    ``memory_budget_bytes`` accepts a byte count or a size string such as ``"32 MiB"``
+    (default 256 MiB, minimum 1 MiB). It also controls the input block size. A Zarr store
+    supplies rows in batches. An in-memory SpatialData object must also fit one Dask partition.
     Allow extra memory for input data, cell and feature metadata, decoder buffers,
     and results you keep.
     """
@@ -260,8 +263,7 @@ def iter_spatial_cells(  # noqa: C901
 
     if dimension not in (2, 3) or origin_kind not in ("cell", "nuclear"):
         raise ValueError("Use dimension 2 or 3 and a nuclear or cell origin")
-    if not isinstance(memory_budget_bytes, int) or memory_budget_bytes < (1 << 20):
-        raise ValueError("memory_budget_bytes must be an integer >= 1 MiB")
+    memory_budget_bytes = _parse_memory_budget(memory_budget_bytes, minimum_bytes=1 << 20)
     if origin_columns is None:
         prefix = "nucleus" if origin_kind == "nuclear" else "cell"
         origin_columns = [f"{prefix}_centroid_{axis}" for axis in "xyz"[:dimension]]
@@ -312,7 +314,13 @@ def iter_spatial_cells(  # noqa: C901
     columns = [*axes, cell_key, feature_key] + ([qv_key] if qv_key else [])
     # Bound decoder and coordinate-conversion batches independently of the packed-cell buffer.
     frames = _iter_transcript_frames(
-        source, points, points_key, columns, min(block_rows, 1 << 16), requested, cell_key
+        source,
+        points,
+        points_key,
+        columns,
+        batch_rows=min(block_rows, 262_144),
+        selected=requested,
+        cell_key=cell_key,
     )
     # Each fragment holds one cell's rows from one input batch.
     # All batches share the same list of feature names so each code keeps its meaning.

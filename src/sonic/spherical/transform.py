@@ -26,7 +26,7 @@ from sonic.spherical.basis import (
     _restore_signed_modes,
     iter_basis_orders,
 )
-from sonic.utils import _as_label_vector, _require_integer
+from sonic.utils import _as_label_vector, _parse_memory_budget, _require_integer
 
 
 @dataclass(frozen=True)
@@ -151,8 +151,9 @@ class SphericalTransform:
         The transform can use a smaller block to fit the memory budget.
     feature_batch_size : int, default 64
         Maximum number of features to process in one batch.
-    memory_budget_mb : float, default 256
-        Budget in MiB for the output and temporary arrays of one active cell.
+    memory_budget_bytes : int or str, default 268435456 (256 MiB)
+        Budget for the output and temporary arrays of one active cell. Supply a byte
+        count or a size such as ``"32 MiB"``.
         Allow extra memory for input arrays, Python objects and pandas indexes.
         The transform estimates the workspace used by the native NUFFT library.
     eps : float, default 1e-9
@@ -203,7 +204,7 @@ class SphericalTransform:
         min_label_count=20,
         chunk_size=512,
         feature_batch_size=64,
-        memory_budget_mb=256,
+        memory_budget_bytes: int | str = 256 << 20,
         eps=1e-9,
         angular_tolerance=1e-6,
     ):
@@ -223,9 +224,7 @@ class SphericalTransform:
         self.min_label_count = _require_integer(min_label_count, "min_label_count")
         self.chunk_size = _require_integer(chunk_size, "chunk_size")
         self.feature_batch_size = _require_integer(feature_batch_size, "feature_batch_size")
-        self.memory_budget_mb = float(memory_budget_mb)
-        if not np.isfinite(self.memory_budget_mb) or self.memory_budget_mb <= 0:
-            raise ValueError("memory_budget_mb must be finite and positive.")
+        self.memory_budget_bytes = _parse_memory_budget(memory_budget_bytes)
         for value, name in [(eps, "eps"), (angular_tolerance, "angular_tolerance")]:
             if not np.isfinite(value) or not 0 < value < 1:
                 raise ValueError(f"{name} must be finite and between 0 and 1.")
@@ -239,11 +238,6 @@ class SphericalTransform:
         self._compact_degrees = self.orders[modes >= 0]
         # Each positive mode represents a pair. Each zero mode occurs only once.
         self._mode_weights = np.where(modes[modes >= 0] == 0, 1, 2)
-
-    @property
-    def _budget_bytes(self):
-        """Return the memory budget for one active cell in bytes."""
-        return self.memory_budget_mb * 2**20
 
     def _band_mean(self, values):
         """Average the frequency points in each band with Gauss-Legendre weights.
@@ -271,7 +265,7 @@ class SphericalTransform:
         )
         block_size = min(self.chunk_size, int(budget_bytes // max(64 * n_frequencies * n_modes, 1)))
         if block_size < 1:
-            raise MemoryError("Direct workspace exceeds memory_budget_mb; reduce the basis.")
+            raise MemoryError("Direct workspace exceeds memory_budget_bytes; reduce the basis.")
         feature_sums = np.zeros((len(features), n_frequencies, n_modes), dtype=complex)
         basis_sum = np.zeros((n_frequencies, n_modes), dtype=complex)
         sum_squared_basis = np.zeros((self.max_order + 1, n_frequencies))
@@ -307,7 +301,9 @@ class SphericalTransform:
         n_frequencies, n_modes = len(self.frequencies), len(self._compact_degrees)
         n_directions = resolution if self.dimension == 2 else 2 * resolution**2
         if 64 * n_frequencies * n_directions + 32 * n_directions * n_modes > budget_bytes:
-            raise MemoryError("Angular quadrature exceeds memory_budget_mb; use direct evaluation.")
+            raise MemoryError(
+                "Angular quadrature exceeds memory_budget_bytes; use direct evaluation."
+            )
         if self.dimension == 2:
             phi = np.arange(resolution) * 2 * np.pi / resolution
             directions = np.column_stack([np.cos(phi), np.sin(phi)])
@@ -473,8 +469,8 @@ class SphericalTransform:
             # FINUFFT also needs contiguous coordinate columns and per-molecule radii.
             row_bytes += 8 * (self.dimension + 1)
         molecule_bytes = n_molecules * row_bytes
-        if molecule_bytes >= self._budget_bytes:
-            raise MemoryError("Per-molecule workspace exceeds memory_budget_mb.")
+        if molecule_bytes >= self.memory_budget_bytes:
+            raise MemoryError("Per-molecule workspace exceeds memory_budget_bytes.")
         if np.iscomplexobj(coords) or np.iscomplexobj(origin):
             raise ValueError("coords and origin must be real.")
         points = np.array(coords, dtype=float, copy=True)
@@ -515,10 +511,10 @@ class SphericalTransform:
             + 8 * n_bands
             + (16 * n_frequencies * len(self.orders) if keep_coefficients else 0)
         )
-        workspace_bytes = self._budget_bytes - molecule_bytes - output_bytes
+        workspace_bytes = self.memory_budget_bytes - molecule_bytes - output_bytes
         if workspace_bytes <= 64 * n_frequencies * n_modes:
             raise MemoryError(
-                "Per-molecule workspace and requested spectrum exceed memory_budget_mb; "
+                "Per-molecule workspace and requested spectrum exceed memory_budget_bytes; "
                 "select fewer features or increase the budget."
             )
         power = np.full((len(names), n_bands, self.max_order + 1), np.nan)

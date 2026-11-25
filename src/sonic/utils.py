@@ -135,7 +135,7 @@ _NUFFT_CHUNK_CAP = 32
 _NUFFT_HIGH_PRECISION_EPS = 1e-9
 
 
-def _parse_memory_budget(memory_budget_bytes: int | str) -> int:
+def _parse_memory_budget(memory_budget_bytes: int | str, *, minimum_bytes: int = 1) -> int:
     """Parse positive bytes or a case-insensitive size such as '1.5 GiB'."""
     message = "memory_budget_bytes must be positive whole bytes or a size such as '2 GiB'."
     if isinstance(memory_budget_bytes, str):
@@ -155,6 +155,8 @@ def _parse_memory_budget(memory_budget_bytes: int | str) -> int:
         or memory_budget_bytes <= 0
     ):
         raise ValueError(message)
+    if memory_budget_bytes < minimum_bytes:
+        raise ValueError(f"memory_budget_bytes must be at least {minimum_bytes} bytes.")
     return int(memory_budget_bytes)
 
 

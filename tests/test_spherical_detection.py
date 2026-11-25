@@ -409,7 +409,13 @@ class TestDetectorSpherical:
     def test_budget_size_units_and_minimum(self):
         det = DetectorSpherical(memory_budget_bytes="1.5 MB").setup_data(None)
         assert det.kernel_params_["memory_budget_bytes"] == 1_500_000
+        args = {"coords": [[0, 0], [1, 0]], "origin": [0, 0], "bandwidth": 1}
+        assert (
+            SphericalKernel(**args, memory_budget_bytes="1.5 MB").memory_budget_bytes == 1_500_000
+        )
         for invalid in ("1 MB", "8 megas"):
+            with pytest.raises(ValueError, match="memory_budget_bytes"):
+                SphericalKernel(**args, memory_budget_bytes=invalid)
             with pytest.raises(ValueError, match="memory_budget_bytes"):
                 DetectorSpherical(memory_budget_bytes=invalid)
             with pytest.raises(ValueError, match="memory_budget_bytes"):

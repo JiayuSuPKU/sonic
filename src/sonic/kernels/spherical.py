@@ -98,7 +98,7 @@ from scipy.special import roots_legendre
 
 from sonic.kernels.base import Kernel
 from sonic.spherical.basis import iter_basis_orders
-from sonic.utils import _require_integer
+from sonic.utils import _parse_memory_budget, _require_integer
 
 
 class DegenerateSupport(ValueError):
@@ -153,8 +153,8 @@ class SphericalKernel(Kernel):
         Number of radial frequency points for numerical integration.
         By default, the kernel selects this number from the bandwidth and the
         greatest distance from the origin.
-    memory_budget_bytes : int, optional
-        Memory budget for work arrays, in bytes. The default is 64 MiB.
+    memory_budget_bytes : int or str, default 67108864 (64 MiB)
+        Work array budget as a byte count or a size such as ``"32 MiB"`` (minimum 1 MiB).
         The kernel uses this budget to select block sizes and check allocations.
         Total process memory can exceed the budget.
 
@@ -186,7 +186,7 @@ class SphericalKernel(Kernel):
         bandwidth,
         order_weights=(0.50, 0.35, 0.15),
         quadrature_order=None,
-        memory_budget_bytes=64 << 20,
+        memory_budget_bytes: int | str = 64 << 20,
     ):
         super().__init__()
         points = np.asarray(coords)
@@ -220,9 +220,7 @@ class SphericalKernel(Kernel):
             raise ValueError(
                 "order_weights must contain three finite nonnegative weights with positive total"
             )
-        self.memory_budget_bytes = _require_integer(
-            memory_budget_bytes, "memory_budget_bytes", 1 << 20
-        )
+        self.memory_budget_bytes = _parse_memory_budget(memory_budget_bytes, minimum_bytes=1 << 20)
         if self.n < 2:
             raise DegenerateSupport("At least two molecules are required")
         self.origin = center.astype(float)

@@ -1,6 +1,7 @@
 """Tests for spherical cell data, harmonic bases, and transforms."""
 
 import itertools
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -160,6 +161,14 @@ class TestSpatialDataReader:
         assert cell.cell_id == "a"
         assert cell.transform_input()["labels"].tolist() == ["A", "B"]
 
+    @pytest.mark.parametrize(
+        "budget, expected_rows", [("32 MiB", 65_536), ("128 MiB", 262_144), ("2 GiB", 262_144)]
+    )
+    def test_reader_decode_batch_limit(self, slide, budget, expected_rows):
+        with patch("sonic.spherical.data._iter_transcript_frames", return_value=()) as read:
+            list(iter_spatial_cells(slide, origin_columns=["cx", "cy"], memory_budget_bytes=budget))
+        assert read.call_args.kwargs["batch_rows"] == expected_rows
+
     def test_cell_spanning_reader_blocks_stays_in_memory(self, tmp_path):
         n = 4100
         points = PointsModel.parse(
@@ -182,7 +191,7 @@ class TestSpatialDataReader:
             cell_key="cell_id",
             feature_key="gene",
             origin_columns=["cx", "cy"],
-            memory_budget_bytes=1 << 20,
+            memory_budget_bytes="1 MiB",
             scratch_dir=tmp_path / "unused",
         ):
             with pytest.raises(MemoryError):
@@ -390,7 +399,8 @@ class TestSphericalTransform:
             {"feature_batch_size": True},
             {"quadrature_order": 0},
             {"min_label_count": 0},
-            {"memory_budget_mb": np.inf},
+            {"memory_budget_bytes": np.inf},
+            {"memory_budget_bytes": "0.5 B"},
             {"eps": 0},
         ],
     )
@@ -423,15 +433,22 @@ class TestSphericalTransform:
         data = cell(2, n=100_000)
         monkeypatch.setattr(pd, "factorize", lambda *a, **kw: pytest.fail("allocated label codes"))
         with pytest.raises(MemoryError, match="Per-molecule"):
-            transform(2, backend=backend, memory_budget_mb=1).transform(**data)
+            transform(2, backend=backend, memory_budget_bytes="1 MiB").transform(**data)
+
+    def test_transform_budget_units(self):
+        assert transform(2).memory_budget_bytes == 256 << 20
+        model = transform(2, memory_budget_bytes="1.5 MB")
+        assert model.memory_budget_bytes == 1_500_000
+        with pytest.raises(TypeError, match="unexpected keyword argument 'memory_budget_mb'"):
+            transform(2, memory_budget_mb=1.5)
 
     def test_memory_guards_and_streaming(self):
         with pytest.raises(MemoryError):
-            transform(3, memory_budget_mb=0.001).transform(**cell(3))
+            transform(3, memory_budget_bytes="1 KiB").transform(**cell(3))
         data = cell(3)
         data["coords"] *= 100
         with pytest.raises(MemoryError):
-            transform(3, backend="nufft3", memory_budget_mb=2).transform(**data)
+            transform(3, backend="nufft3", memory_budget_bytes="2 MiB").transform(**data)
         consumed = []
 
         def source():
@@ -464,6 +481,6 @@ class TestSphericalTransform:
             coords, labels, origin=[0, 0], origin_kind="cell"
         )
         nufft = SphericalTransform(
-            [0, 0.1, 0.2], backend="nufft3", memory_budget_mb=2, **options
+            [0, 0.1, 0.2], backend="nufft3", memory_budget_bytes="2 MiB", **options
         ).transform(coords, labels, origin=[0, 0], origin_kind="cell")
         assert_allclose(nufft.power, direct.power, atol=1e-10, rtol=1e-6)

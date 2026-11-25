@@ -247,6 +247,9 @@ after the parent merges all contributing batches.
 Set ``memory_budget_bytes`` on the detector to set its default workspace
 (2 GiB, minimum 1 MiB). Supply an integer byte count or a size string.
 For example, ``"256 MB"`` uses decimal units and ``"256 MiB"`` uses binary units.
+The standalone reader, kernel and transform accept the same formats. Their defaults
+are 256 MiB for buffered transcripts, 64 MiB for one kernel and 256 MiB per
+active transform cell.
 Pass the same keyword to a statistics method to override it for that call::
 
    detector.compute_qstat(genes, n_jobs=4, memory_budget_bytes="256 MiB")
@@ -264,9 +267,13 @@ Use ``cell_ordered=True`` when transcripts follow cell-table order across all
 input partitions. The reader then buffers one cell at a time. Unordered
 input requires enough space for all retained rows before the first cell can be
 scored. Both paths raise ``MemoryError`` on overflow and keep rows in memory.
-A local Zarr path filters selected cell IDs in Parquet and streams at most
-65,536 transcript rows per decoding batch. A cell can span decoding batches. In-memory SpatialData
-also needs space for its largest source partition.
+The reader estimates 512 bytes per input row for decoding and coordinate conversion.
+Each conversion batch has at most ``min(262_144, memory_budget_bytes // 512)`` rows.
+A 32 MiB reader budget allows 65,536 rows. Budgets of 128 MiB or more allow
+262,144 rows. This ceiling limits temporary arrays when buffering complete cells
+requires more memory. Actual process memory also includes the buffered cells and metadata.
+For a local Zarr path the limit applies to the Parquet scan. For in-memory SpatialData
+it applies after Dask loads a partition. The reader joins cell fragments before scoring.
 
 The detector keeps a molecule-by-feature matrix for one cell in RAM. Only
 degrees with positive weights occupy columns. For a radial-only analysis, set

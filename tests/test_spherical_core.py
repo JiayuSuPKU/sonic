@@ -169,6 +169,30 @@ class TestSpatialDataReader:
             list(iter_spatial_cells(slide, origin_columns=["cx", "cy"], memory_budget_bytes=budget))
         assert read.call_args.kwargs["batch_rows"] == expected_rows
 
+    @pytest.mark.parametrize("backed", [False, True])
+    def test_min_cell_molecules_after_quality_and_assembly(self, slide, backed, tmp_path):
+        slide.tables["cells"].obs.loc["row1", "cx"] = np.nan
+        source = slide
+        if backed:
+            source = tmp_path / "s.zarr"
+            slide.write(source)
+        # Cell a has two quality-passing transcripts and a missing centroid; b has three.
+        (cell,) = iter_spatial_cells(
+            source, origin_columns=["cx", "cy"], qv_key="qv", min_cell_molecules=3
+        )
+        assert cell.cell_id == "b" and cell.feature_counts().to_dict() == {"A": 2, "B": 1}
+        with pytest.raises(ValueError, match="Invalid origin for cell a"):
+            list(
+                iter_spatial_cells(
+                    source, origin_columns=["cx", "cy"], qv_key="qv", min_cell_molecules=2
+                )
+            )
+
+    @pytest.mark.parametrize("invalid", [0, -1, 2.5, True])
+    def test_invalid_min_cell_molecules(self, slide, invalid):
+        with pytest.raises(ValueError, match="min_cell_molecules"):
+            next(iter_spatial_cells(slide, min_cell_molecules=invalid))
+
     def test_cell_spanning_reader_blocks_stays_in_memory(self, tmp_path):
         n = 4100
         points = PointsModel.parse(

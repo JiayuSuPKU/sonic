@@ -228,6 +228,162 @@ class TestSphericalKernel:
 
 
 class TestDetectorSpherical:
+    def test_default_counts_include_nonempty_cells_and_require_variable_labels(self):
+        xy = np.array([[0.0, 1.0], [2.0, 0.0]])
+        slide = make_slide(
+            [
+                (xy[:1], ["A"], "t"),
+                (xy, ["A", "A"], "t"),
+                (xy, ["A", "B"], "t"),
+            ]
+        )
+        det = DetectorSpherical().setup_data(slide)
+        panel = {"features": None, "pairs": [("A", "B"), ("B", "absent")]}
+        first, second, cell = det.iter_statistics(**panel, n_jobs=1)
+        for frame in (first, second):
+            assert frame.test.tolist() == ["R", "R"]
+            assert frame.status.eq("below_min_gene_count").all()
+        assert cell.cell_id.eq("2").all()
+        assert cell.test.tolist() == ["Q", "Q", "R", "R"]
+        assert cell.count_1.eq(1).all()
+        (group,) = det.iter_statistics(**panel, groupby="type", n_jobs=1)
+        assert group.n_cells_seen.eq(3).all()
+        assert group.loc[group.Feature_2.ne("absent"), "n_cells"].eq(1).all()
+        assert group.loc[group.Feature_2.eq("absent"), "n_cells"].item() == 0
+        assert group.loc[group.Feature_2.eq("absent"), "status"].item() == "below_min_gene_count"
+
+    def test_setup_count_filters_keep_cell_background_and_adjust_eligible_tests(self, monkeypatch):
+        from scipy.stats import false_discovery_control
+
+        rng = np.random.default_rng(23)
+        labels = [
+            ["A"] * 5 + ["B"] * 5 + ["C"] * 5 + ["D"],
+            ["A"] * 7 + ["B"] * 4 + ["C"] * 5,
+            [str(i) for i in range(16)],
+            ["A"] * 5 + ["B"] * 5 + ["C"] * 5,
+            ["A"] * 16,
+        ]
+        slide = make_slide(
+            [
+                (rng.normal(size=(len(genes), 2)), genes, "empty" if i == 4 else "t")
+                for i, genes in enumerate(labels)
+            ]
+        )
+        det = DetectorSpherical(quadrature_order=5).setup_data(slide)
+        panel = {
+            "features": ["C", "A", "D", "B"],
+            "pairs": [("B", "A"), ("C", "A"), ("C", "D"), ("C", "B")],
+        }
+        reference = list(det.iter_statistics(**panel, n_jobs=1))
+        det.setup_data(slide, min_cell_molecules=16, min_gene_count=np.int64(5))
+        monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
+        frames = list(det.iter_statistics(**panel, n_jobs=2))
+        assert [frame.cell_id.iat[0] for frame in frames] == ["0", "1", "2", "4"]
+        for frame in frames:
+            assert frame.Feature_1.tolist() == panel["features"] + [a for a, _ in panel["pairs"]]
+            assert frame.n_molecules.eq(16).all()
+        for actual, full in zip(frames[:2], reference[:2], strict=True):
+            keep = full.count_1.ge(5) & (full.test.eq("Q") | full.count_2.ge(5))
+            expected = full.loc[keep].reset_index(drop=True)
+            expected["P_adj"] = expected.groupby("test").P_value.transform(false_discovery_control)
+            pd.testing.assert_frame_equal(actual.loc[keep].reset_index(drop=True), expected)
+            skipped = actual.loc[~keep]
+            assert skipped.status.eq("below_min_gene_count").all()
+            assert skipped[["statistic", "P_value", "P_adj"]].isna().all().all()
+            pd.testing.assert_frame_equal(
+                skipped[["count_1", "count_2"]], full.loc[~keep, ["count_1", "count_2"]]
+            )
+            assert actual.n_molecules.eq(16).all()
+            assert actual.attrs["spherical"]["min_gene_count"] == 5
+            assert actual.attrs["spherical"]["min_cell_molecules"] == 16
+        assert frames[2].status.eq("below_min_gene_count").all()
+        constant = frames[3].loc[frames[3].test.eq("Q") & frames[3].Feature_1.eq("A")].iloc[0]
+        assert constant.status == "constant_label" and constant.count_1 == 16
+        assert np.isnan(constant.statistic) and np.isnan(constant.P_adj)
+
+        q = det.compute_qstat(n_jobs=1)
+        assert list(zip(q.cell_id, q.Feature, strict=True)) == [
+            ("0", "A"),
+            ("0", "B"),
+            ("0", "C"),
+            ("1", "A"),
+            ("1", "C"),
+        ]
+        grouped = det.compute_rstat(pairs=panel["pairs"], groupby="type", n_jobs=2)
+        empty = grouped.loc[grouped.group.eq("empty")]
+        assert len(empty) == len(panel["pairs"]) and empty.n_cells_seen.eq(1).all()
+        assert empty.status.eq("below_min_gene_count").all() and empty.n_cells.eq(0).all()
+        by_pair = grouped.loc[grouped.group.eq("t")].set_index(["Feature_1", "Feature_2"])
+        assert by_pair.n_cells_seen.eq(3).all()
+        assert by_pair.n_cells.to_dict() == {
+            ("B", "A"): 1,
+            ("C", "A"): 2,
+            ("C", "D"): 0,
+            ("C", "B"): 1,
+        }
+        pair_scores = [
+            frame.loc[frame.Feature_1.eq("C") & frame.Feature_2.eq("A"), "statistic"].iat[0]
+            for frame in frames[:2]
+        ]
+        assert by_pair.loc[("C", "A"), "R"] == pytest.approx(sum(pair_scores))
+
+        # A wholly ineligible explicit panel can return counts without a kernel.
+        def unexpected_kernel(*args, **kwargs):
+            pytest.fail("No eligible test requires a kernel")
+
+        monkeypatch.setattr(spherical, "SphericalKernel", unexpected_kernel)
+        flagged = det.compute_qstat(["D"], groupby="type", n_jobs=1)
+        assert flagged.n_cells.tolist() == [0, 0]
+        assert flagged.status.eq("below_min_gene_count").all()
+        pair = det.compute_rstat(pairs=[("C", "D")], n_jobs=1, return_pval=False)
+        assert pair.count_2.tolist() == [1, 0, 0, 0] and pair.R.isna().all()
+
+    def test_group_ineligible_reasons_merge_across_batches(self, monkeypatch):
+        xy = np.eye(2)
+        constant = (xy, ["A", "A"])
+        absent = (xy, ["B", "B"])
+        degenerate = (np.zeros_like(xy), ["A", "B"])
+        cells = [
+            (points, labels, group)
+            for group, members in [
+                ("constant", [absent, constant, absent]),
+                ("degenerate", [constant, degenerate, absent]),
+            ]
+            for points, labels in members
+        ]
+        det = DetectorSpherical().setup_data(make_slide(cells))
+        monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
+        serial = det.compute_qstat("A", groupby="type", n_jobs=1)
+        parallel = det.compute_qstat("A", groupby="type", n_jobs=2)
+        pd.testing.assert_frame_equal(serial, parallel)
+        assert serial.status.tolist() == ["constant_label", "degenerate_support"]
+        assert serial.n_cells.eq(0).all() and serial.n_cells_seen.eq(3).all()
+        assert serial[["Q", "P_value", "P_adj"]].isna().all().all()
+
+    def test_depth_and_gene_counts_follow_transcript_quality_filter(self):
+        rng = np.random.default_rng(5)
+        slide = make_slide(
+            [
+                (rng.normal(size=(10, 2)), ["A"] * 5 + ["B"] * 4 + ["low"], "t"),
+                (rng.normal(size=(11, 2)), ["A"] * 5 + ["B"] * 4 + ["C", "low"], "t"),
+            ]
+        )
+        points = slide.points["transcripts"]
+        points["qv"] = 20 * (points.feature_name != "low").astype(int)
+        det = DetectorSpherical().setup_data(
+            slide, qv_key="qv", min_cell_molecules=10, min_gene_count=5
+        )
+        q = det.compute_qstat(n_jobs=1)
+        assert list(zip(q.cell_id, q.Feature, q.count_1, q.n_molecules, strict=True)) == [
+            ("1", "A", 5, 10)
+        ]
+        det.setup_data(slide)
+        assert len(det.compute_qstat("B", n_jobs=1)) == 2
+        for key in ("min_cell_molecules", "min_gene_count"):
+            for invalid in (0, -1, 2.5, True):
+                with pytest.raises(ValueError, match=key):
+                    det.setup_data(slide, **{key: invalid})
+
     def test_automatic_default_runs_single_batch_locally(self, monkeypatch):
         from inspect import signature
 
@@ -500,14 +656,16 @@ class TestDetectorSpherical:
             chunk_size=1,
         )
         qframe = det.compute_qstat(["A", "B", "absent"])
+        assert qframe.Feature.tolist() == ["A", "B", "absent"] * 3
+        assert qframe.attrs["spherical"]["min_cell_molecules"] == 1
+        assert qframe.attrs["spherical"]["min_gene_count"] == 1
         np.testing.assert_allclose(q, qframe.Q[:2])
         np.testing.assert_allclose(p, qframe.P_value[:2])
         rr, rp = spatial_r_test(genes == "A", genes == "B", k)
         assert (rr, rp) == pytest.approx((cell.R[0], cell.P_value[0]))
-        assert qframe.iloc[2].status == "absent_or_constant_label" and np.isnan(
-            qframe.iloc[2].P_value
-        )
-        assert qframe.iloc[2].n_molecules == len(x)
+        absent = qframe.loc[qframe.Feature.eq("absent")]
+        assert absent.status.eq("below_min_gene_count").all() and absent.P_value.isna().all()
+        assert absent.n_molecules.tolist() == [len(x)] * 3
         assert "P_value" not in det.compute_qstat(["A"], return_pval=False)
         assert list(det.compute_qstat([], groupby="type").Q) == []
         with pytest.raises(ValueError, match="binary"):
@@ -533,7 +691,10 @@ class TestDetectorSpherical:
         assert q.loc["mixed", "max_variance_fraction"] == pytest.approx(1)
         assert q.loc["constant", "null_variance"] == pytest.approx(0)
         assert np.isnan(q.loc["constant", "max_variance_fraction"])
-        assert groups[groups.Feature == "absent"].null_variance.isna().all()
+        assert (
+            groups.loc[groups.Feature.eq("absent"), "status"].tolist()
+            == ["below_min_gene_count"] * 2
+        )
 
     def test_single_cell_and_population_use_distinct_concentration_warnings(self):
         rng = np.random.default_rng(423)
@@ -626,7 +787,7 @@ class TestDetectorSpherical:
         rng = np.random.default_rng(227)
         x = rng.normal(size=(1400, 3))
         genes = ["rare"] + ["other"] * 7 + ["bg"] * 1392
-        data = make_slide([(x, genes, "t"), (np.ones((6, 3)), ["rare"] * 2 + ["bg"] * 4, "t")])
+        data = make_slide([(x, genes, "t"), (np.ones((6, 3)), ["rare"] * 2 + ["other"] * 4, "t")])
 
         def detect(budget):
             det = DetectorSpherical(bandwidth=1.5, memory_budget_bytes=budget).setup_data(

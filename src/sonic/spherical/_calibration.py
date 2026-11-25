@@ -486,6 +486,17 @@ class FixedCountSum:
         """Record why a cell could not contribute. Used if no cell is eligible."""
         self._invalid_reason = "degenerate_support"
 
+    def note_ineligible(self, reason):
+        """Keep the furthest eligibility check reached when no cell contributes."""
+        stages = (
+            "absent_or_constant_label",
+            "below_min_gene_count",
+            "constant_label",
+            "degenerate_support",
+        )
+        if stages.index(reason) > stages.index(self._invalid_reason):
+            self._invalid_reason = reason
+
     def add(self, kernel, a, b, components, *, cell_id=None):
         """Add the observed score and null moments for one eligible cell.
 
@@ -580,8 +591,7 @@ class FixedCountSum:
         ):
             self._largest_cell = cell
         self._gamma_moments += other._gamma_moments
-        if other._invalid_reason == "degenerate_support":
-            self.note_degenerate_support()
+        self.note_ineligible(other._invalid_reason)
 
     def _calibrate(self, excess, total, *, nodes=32):
         """Return the p-value and calibration method for an eligible group or cell."""

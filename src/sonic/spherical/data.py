@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from sonic.utils import _parse_memory_budget
+from sonic.utils import _parse_memory_budget, _require_integer
 
 
 @dataclass
@@ -229,6 +229,7 @@ def iter_spatial_cells(  # noqa: C901
     cell_ids=None,
     qv_key=None,
     min_qv=20,
+    min_cell_molecules: int = 1,
     valid_origin_key=None,
     cell_ordered=False,
     memory_budget_bytes: int | str = 256 << 20,
@@ -244,6 +245,9 @@ def iter_spatial_cells(  # noqa: C901
     Supply cell origins in micrometres in the selected coordinate system.
     The reader converts transcript coordinates to that system. All transcripts
     that pass the quality filter provide the background for each cell.
+    Set ``min_cell_molecules`` to a positive integer to yield cells with at least that many
+    transcripts after quality filtering and assembly across input batches.
+    The default of one yields every nonempty selected cell.
     Set ``valid_origin_key`` to skip cells whose origin flag is false or missing.
 
     Set ``cell_ordered=True`` if the transcripts follow the row order of the cell table
@@ -264,6 +268,7 @@ def iter_spatial_cells(  # noqa: C901
     if dimension not in (2, 3) or origin_kind not in ("cell", "nuclear"):
         raise ValueError("Use dimension 2 or 3 and a nuclear or cell origin")
     memory_budget_bytes = _parse_memory_budget(memory_budget_bytes, minimum_bytes=1 << 20)
+    min_cell_molecules = _require_integer(min_cell_molecules, "min_cell_molecules")
     if origin_columns is None:
         prefix = "nucleus" if origin_kind == "nuclear" else "cell"
         origin_columns = [f"{prefix}_centroid_{axis}" for axis in "xyz"[:dimension]]
@@ -342,6 +347,9 @@ def iter_spatial_cells(  # noqa: C901
     if valid_origins is not None:
         fragments = ((index, rows) for index, rows in fragments if valid_origins[index])
     for cell_index, rows in _group_cell_rows(fragments, keys, cell_ordered, memory_budget_bytes):
+        transcripts = np.frombuffer(rows, dtype=dtype)
+        if len(transcripts) < min_cell_molecules:
+            continue
         origin = origins[cell_index]
         if not np.isfinite(origin).all():
             raise ValueError(f"Invalid origin for cell {keys[cell_index]}")
@@ -350,7 +358,7 @@ def iter_spatial_cells(  # noqa: C901
             origin,
             origin_kind,
             {name: values[cell_index] for name, values in groups.items()},
-            np.frombuffer(rows, dtype=dtype),
+            transcripts,
             feature_names,
             block_rows,
         )

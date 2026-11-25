@@ -26,7 +26,9 @@ main process runs them.
        path = "kidney.zarr"
        genes = ["LRP2", "ALDOB"]
        pairs = [("LRP2", "ALDOB")]
-       detector = DetectorSpherical().setup_data(path)
+       detector = DetectorSpherical().setup_data(
+           path, qv_key="qv", min_qv=20, min_cell_molecules=500, min_gene_count=5
+       )
 
        q = detector.compute_qstat(features=genes)
        print(q[["cell_id", "Feature", "Q", "excess", "P_adj", "status"]].head())
@@ -59,8 +61,11 @@ Input coordinates and cell selection
   detector subtracts the supplied origin and retains physical distances.
 * **Filtering.** Use ``cell_ids`` to select cells or ``valid_origin_key`` to
   skip cells whose centroid validity flag is false or missing. Set ``qv_key``
-  to enable transcript quality filtering (``min_qv=20`` by default). Genes
-  outside the requested test panel still contribute to the background.
+  to enable transcript quality filtering (``min_qv=20`` by default).
+  The example keeps cells with at least 500 quality-passing transcripts
+  and tests each gene with at least 5 copies in that cell.
+  All quality-passing transcripts in a retained cell contribute
+  to the background.
 
 See :func:`~sonic.spherical.data.iter_spatial_cells` for all reader options.
 
@@ -80,12 +85,17 @@ Read a result
   See :ref:`spherical-kernel-guide` for examples.
 * **Multiplicity.** ``P_adj`` applies Benjamini–Hochberg correction to finite
   ``P_value`` entries separately across Q genes and across R pairs **within
-  each cell or group**. The requested panel defines the correction family.
+  each cell or group**. With count filters, only qualifying tests from the
+  requested panel enter the correction family.
   Set ``return_pval=False`` to skip p-value calculation.
 
 For grouped results, check ``n_cells`` (eligible for this gene or pair) against
-``n_cells_seen`` (all cells read for the group). A cell contributes when its
-geometry supports the kernel and each tested label is present and nonconstant.
+``n_cells_seen`` (all cells in the group that pass the cell filter, including
+cells with no qualifying tests). A cell contributes when its geometry supports
+the kernel and each tested label is present, nonconstant and meets the count cutoff.
+If no cell contributes to an explicit test, the group row has ``n_cells=0``.
+Its status reports the furthest check reached by any cell in the group:
+count cutoff, label variation, then kernel geometry (``degenerate_support``).
 Group Q has null mean ``n_cells``. Group R has null mean equal to the sum of the
 cell-specific means. Read ``excess`` alongside ``null_variance`` and
 ``n_cells`` when groups differ in size.

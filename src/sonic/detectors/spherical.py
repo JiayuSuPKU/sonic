@@ -167,6 +167,27 @@ def _spherical_result_frame(rows, return_pval, settings):
     return frame
 
 
+def _scorable_tests(counts, n, features, pairs, minimum, states, population, return_pval):
+    """Register result rows in panel order. Only qualifying labels need kernel projections."""
+    genes = counts.index[(counts >= minimum) & (counts < n)] if features is None else features
+    scorable = []
+    for key in chain(((gene, None) for gene in genes), pairs):
+        gene, partner = key
+        if key not in states:
+            states[key] = FixedCountSum(
+                int(partner is not None), population=population, return_pval=return_pval
+            )
+        a = int(counts.get(gene, 0))
+        b = n - a if partner is None else int(counts.get(partner, 0))
+        if a < minimum or (partner is not None and b < minimum):
+            states[key].note_ineligible("below_min_gene_count")
+        elif a == n:
+            states[key].note_ineligible("constant_label")
+        else:
+            scorable.append((key, a, b))
+    return scorable
+
+
 class DetectorSpherical(Detector):
     """Test gene localization in segmented cells in two or three dimensions.
 
@@ -208,6 +229,8 @@ class DetectorSpherical(Detector):
     """
 
     _available_kernels = ("spherical",)
+    min_cell_molecules: int = 1
+    min_gene_count: int = 1
 
     def __init__(
         self,
@@ -229,7 +252,9 @@ class DetectorSpherical(Detector):
     def _merge_kernel_defaults(self, method, user_params):
         return user_params
 
-    def setup_data(self, data, **reader_options):
+    def setup_data(
+        self, data, *, min_cell_molecules: int = 1, min_gene_count: int = 1, **reader_options
+    ):
         """Configure the transcript reader for subsequent Q and R tests.
 
         Parameters
@@ -237,6 +262,11 @@ class DetectorSpherical(Detector):
         data : spatialdata.SpatialData, str, or pathlib.Path
             SpatialData object or path to a local SpatialData Zarr store. The
             detector reads transcripts when you request statistics.
+        min_cell_molecules : int, default 1
+            Positive integer. Keep cells with at least this many transcripts after reader filters.
+        min_gene_count : int, default 1
+            Positive integer. For a given cell, only test genes with at least this
+            many transcripts after reader filters.
         **reader_options
             Keyword arguments for :func:`~sonic.spherical.data.iter_spatial_cells`.
             The options below control which transcripts and cells enter the tests.
@@ -291,6 +321,10 @@ class DetectorSpherical(Detector):
         DetectorSpherical
             This detector, ready to compute statistics.
         """
+        self.min_cell_molecules, self.min_gene_count = (
+            _require_integer(min_cell_molecules, "min_cell_molecules"),
+            _require_integer(min_gene_count, "min_gene_count"),
+        )
         self._source = data
         self._reader = dict(reader_options)
         if "cell_ids" in self._reader and self._reader["cell_ids"] is not None:
@@ -320,7 +354,7 @@ class DetectorSpherical(Detector):
         ----------
         features : str, iterable of str, or None, default ()
             Genes for Q. The empty default skips Q. Use ``None`` to test
-            every gene observed in each cell.
+            every observed gene that passes the setup filters in each cell.
         pairs : iterable of (str, str), default ()
             Gene pairs for R. Give each pair of distinct genes once, in
             either order. The empty default skips R.
@@ -399,6 +433,7 @@ class DetectorSpherical(Detector):
         Only finite p-values enter each correction.
         """
         options = dict(self._reader)
+        options["min_cell_molecules"] = self.min_cell_molecules
         reader_limit = _parse_memory_budget(
             options.get("memory_budget_bytes", budget), minimum_bytes=1 << 20
         )
@@ -439,6 +474,8 @@ class DetectorSpherical(Detector):
                                 else:
                                     totals[key] = state
         for group, states in grouped.items():
+            if not states:
+                continue
             yield _spherical_result_frame(
                 self._rows(states, None, group, group_sizes[group]),
                 return_pval,
@@ -451,6 +488,7 @@ class DetectorSpherical(Detector):
     ):
         """Stream cell frames or update group accumulators using one kernel per cell."""
         groupby = settings["groupby"]
+        min_gene_count = settings["min_gene_count"]
         aggregate = groupby is not None
         for cell in cells:
             group = cell.cell_id if groupby is None else cell.annotations[groupby]
@@ -462,11 +500,13 @@ class DetectorSpherical(Detector):
             if aggregate:
                 group_sizes[group] += 1
             counts = cell.feature_counts()
-            tests = [(g, None) for g in (counts.index if features is None else features)] + pairs
-            # Compute the cell's Q or R tests as well as useful diagnostics.
-            diagnostic = cls._add_cell(
-                kernel_params, cell, counts, tests, states, aggregate, return_pval
+            tests = _scorable_tests(
+                counts, len(cell), features, pairs, min_gene_count, states, aggregate, return_pval
             )
+            if not tests and (aggregate or not states):
+                continue
+            # Compute the cell's Q or R tests as well as useful diagnostics.
+            diagnostic = cls._add_cell(kernel_params, cell, tests, states)
             if not aggregate:
                 # Expand each accumulator into one row per test.
                 rows = cls._rows(states, cell.cell_id, None, 1)
@@ -484,11 +524,13 @@ class DetectorSpherical(Detector):
             "quadrature_order": self.kernel_params_["quadrature_order"],
             "dimension": self._reader.get("dimension", 2),
             "origin_kind": self._reader.get("origin_kind", "nuclear"),
+            "min_cell_molecules": self.min_cell_molecules,
+            "min_gene_count": self.min_gene_count,
             "groupby": groupby,
         }
 
     @staticmethod
-    def _add_cell(kernel_params, cell, counts, tests, states, population, return_pval):
+    def _add_cell(kernel_params, cell, tests, states):
         """Add one cell's Q and R scores and fixed-count null moments to ``states``.
 
         The ``states`` dictionary maps ``(gene, None)`` for Q and ``(gene, partner)``
@@ -496,38 +538,24 @@ class DetectorSpherical(Detector):
         the test score, null moments, and cell diagnostics.
         """
         try:
-            try:
-                kernel = SphericalKernel(
-                    cell.coordinates,
-                    origin=cell.origin,
-                    **kernel_params,
+            kernel = None
+            if tests:
+                try:
+                    kernel = SphericalKernel(cell.coordinates, origin=cell.origin, **kernel_params)
+                except DegenerateSupport:
+                    for key, _, _ in tests:
+                        states[key].note_degenerate_support()
+            if kernel is not None:
+                names = pd.Index(
+                    list(dict.fromkeys(g for key, _, _ in tests for g in key if g is not None))
                 )
-            except DegenerateSupport:
-                kernel = None
-            names = pd.Index(list(dict.fromkeys(g for pair in tests for g in pair if g in counts)))
-            lookup = {g: i for i, g in enumerate(names)}
-            # Compute U.T @ x for each gene's binary label vector x, reusing the kernel factor U.
-            sums = _feature_sums(cell, kernel, names) if kernel is not None and len(names) else None
-            for gene, partner in tests:
-                # Record the Q or R test results (FixedCountSum) to states[(gene, partner)].
-                key = (gene, partner)
-                if key not in states:
-                    states[key] = FixedCountSum(
-                        int(partner is not None), population=population, return_pval=return_pval
-                    )
-                state = states[key]
-                if kernel is None:
-                    state.note_degenerate_support()
-                    continue
-                a = int(counts.get(gene, 0))
-                b = kernel.n - a if partner is None else int(counts.get(partner, 0))
-                if not (0 < a < kernel.n and 0 < b < kernel.n):
-                    continue
-                other = None if partner is None else sums[lookup[partner]]
-                # Compute the per-degree contributions to the Q or R score.
-                components = kernel._components(a, sums[lookup[gene]], b, other)
-                # Add the test score and null moments to the accumulator for this gene or pair.
-                state.add(kernel, a, b, components, cell_id=cell.cell_id)
+                lookup = {g: i for i, g in enumerate(names)}
+                sums = _feature_sums(cell, kernel, names)
+                for key, a, b in tests:
+                    gene, partner = key
+                    other = None if partner is None else sums[lookup[partner]]
+                    components = kernel._components(a, sums[lookup[gene]], b, other)
+                    states[key].add(kernel, a, b, components, cell_id=cell.cell_id)
             return {
                 "quadrature_order": kernel.quadrature_order if kernel is not None else None,
                 "active_orders": kernel.active_orders if kernel is not None else (),
@@ -599,7 +627,8 @@ class DetectorSpherical(Detector):
         Parameters
         ----------
         features : str, iterable of str, or None, default None
-            Genes to test. By default, test every gene observed in each cell.
+            Genes to test. By default, test every observed gene that passes
+            the setup filters in each cell.
         groupby : str, optional
             Cell-table column for grouping cells. By default, report Q for
             each cell. With a group, sum Q over eligible cells in that group.

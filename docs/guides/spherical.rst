@@ -15,21 +15,24 @@ Run Q and R on SpatialData
 Start with a SpatialData object or a path to its local Zarr store. This example
 uses two kidney genes and a cell-type annotation in the cell table. Replace
 the path, gene names and annotation with those in your dataset.
+In a Python script, guard setup, scoring and file writes so that only the
+main process runs them.
 
 .. code-block:: python
 
    from sonic import DetectorSpherical
 
-   path = "kidney.zarr"
-   genes = ["LRP2", "ALDOB"]
-   pairs = [("LRP2", "ALDOB")]
-   detector = DetectorSpherical().setup_data(path)
+   if __name__ == "__main__":
+       path = "kidney.zarr"
+       genes = ["LRP2", "ALDOB"]
+       pairs = [("LRP2", "ALDOB")]
+       detector = DetectorSpherical().setup_data(path)
 
-   q = detector.compute_qstat(features=genes)
-   print(q[["cell_id", "Feature", "Q", "excess", "P_adj", "status"]].head())
+       q = detector.compute_qstat(features=genes)
+       print(q[["cell_id", "Feature", "Q", "excess", "P_adj", "status"]].head())
 
-   r = detector.compute_rstat(pairs=pairs, groupby="cell_type")
-   print(r[["group", "Feature_1", "Feature_2", "R", "excess", "n_cells", "P_adj"]])
+       r = detector.compute_rstat(pairs=pairs, groupby="cell_type")
+       print(r[["group", "Feature_1", "Feature_2", "R", "excess", "n_cells", "P_adj"]])
 
 Both methods accept ``groupby``. Omit it for one row per cell and test.
 Set it to a cell-table column to sum each test's scores and null moments over
@@ -229,17 +232,20 @@ and yields the group frames after reading all cells.
 
 .. code-block:: python
 
-   with open("cell_qr.csv", "w", newline="") as output:
-       for i, frame in enumerate(detector.iter_statistics(features=genes, pairs=pairs)):
-           frame.to_csv(output, index=False, header=(i == 0))
+   if __name__ == "__main__":
+       with open("cell_qr.csv", "w", newline="") as output:
+           for i, frame in enumerate(detector.iter_statistics(features=genes, pairs=pairs)):
+               frame.to_csv(output, index=False, header=(i == 0))
 
-Pass ``n_jobs=4`` to ``iter_statistics``, ``compute_qstat`` or
-``compute_rstat`` to score complete cells in worker processes.
+The three scoring methods default to ``n_jobs=-1``. This schedules complete
+cells across available processes within the scoring workspace. A single
+batch runs in the caller with the full scoring budget, avoiding process startup. Pass ``n_jobs=1`` for
+serial scoring, including when an outer workflow already distributes the work.
 Frames follow serial order. Group p-values and BH adjustments are computed
 after the parent merges all contributing batches.
 
 Set ``memory_budget_bytes`` on the detector to set its default workspace
-(64 MiB, minimum 1 MiB). Supply an integer byte count or a size string.
+(2 GiB, minimum 1 MiB). Supply an integer byte count or a size string.
 For example, ``"256 MB"`` uses decimal units and ``"256 MiB"`` uses binary units.
 Pass the same keyword to a statistics method to override it for that call::
 
@@ -248,13 +254,9 @@ Pass the same keyword to a statistics method to override it for that call::
 With one worker the kernel gets the full budget. With multiple workers,
 the budget is divided equally among them. Three quarters of each share goes
 to the kernel. The remainder allows for two queued input batches per worker
-and their transport copies. In the example, each worker gets 48 MiB for
-scoring and each batch can hold up to 4 MiB of packed rows. A cell larger
-than the usual 4 MiB batching target travels alone if it fits its allowance.
-A cell exceeding that allowance raises ``MemoryError`` before submission.
-Use fewer workers to give each cell more workspace. Automatic concurrency
-(``"auto"`` or ``-1``) targets 64 MiB per worker, subject to CPU and platform
-limits. Guard process-pool calls with ``if __name__ == "__main__":`` in scripts.
+and their transport copies.
+A cell dispatched to a worker that exceeds the input allowance raises ``MemoryError`` before submission.
+Use fewer workers to give each cell more workspace.
 
 The reader also uses the effective call budget as its packed-row limit.
 A smaller ``setup_data(memory_budget_bytes=...)`` can further restrict the reader.
@@ -262,7 +264,8 @@ Use ``cell_ordered=True`` when transcripts follow cell-table order across all
 input partitions. The reader then buffers one cell at a time. Unordered
 input requires enough space for all retained rows before the first cell can be
 scored. Both paths raise ``MemoryError`` on overflow and keep rows in memory.
-A local Zarr path streams transcript columns in batches. In-memory SpatialData
+A local Zarr path filters selected cell IDs in Parquet and streams at most
+65,536 transcript rows per decoding batch. A cell can span decoding batches. In-memory SpatialData
 also needs space for its largest source partition.
 
 The detector keeps a molecule-by-feature matrix for one cell in RAM. Only

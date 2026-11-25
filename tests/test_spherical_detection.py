@@ -228,6 +228,32 @@ class TestSphericalKernel:
 
 
 class TestDetectorSpherical:
+    def test_automatic_default_runs_single_batch_locally(self, monkeypatch):
+        from inspect import signature
+
+        from sonic import DetectorGrid, DetectorIrregular
+        from sonic.spherical import _parallel
+
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 8)
+
+        def unexpected_pool(**kwargs):
+            pytest.fail("A single batch should run in the caller")
+
+        monkeypatch.setattr(_parallel, "ProcessPoolExecutor", unexpected_pool)
+        for cls in (DetectorGrid, DetectorIrregular, DetectorSpherical):
+            for method in (cls.compute_qstat, cls.compute_rstat):
+                assert signature(method).parameters["n_jobs"].default == -1
+        det = DetectorSpherical()
+        assert det.kernel_params_["memory_budget_bytes"] == 2 << 30
+        assert signature(det.iter_statistics).parameters["n_jobs"].default == -1
+        assert spherical._scoring_workspace(-1, 2 << 30)[0] == 8
+        x = np.random.default_rng(7).normal(size=(100, 2))
+        det.setup_data(make_slide([(x, ["A", "B"] * 50, "t")] * 3))
+        opts = {"features": ["A"], "pairs": [("A", "B")], "groupby": "type"}
+        (expected,) = det.iter_statistics(**opts, n_jobs=1)
+        (actual,) = det.iter_statistics(**opts)
+        pd.testing.assert_frame_equal(expected, actual)
+
     @pytest.mark.parametrize("groupby", [None, "type"])
     def test_complete_cell_batches_match_serial(self, tmp_path, monkeypatch, groupby):
         monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
@@ -252,7 +278,7 @@ class TestDetectorSpherical:
             path, dimension=3, cell_ordered=True, scratch_dir=scratch, memory_budget_bytes=1 << 20
         )
         kw = {"features": None, "pairs": [("A", "B"), ("C", "missing")], "groupby": groupby}
-        serial = list(det.iter_statistics(**kw))
+        serial = list(det.iter_statistics(**kw, n_jobs=1))
         batches = list(det.iter_statistics(**kw, n_jobs=2))
         for want, got in zip(serial, batches, strict=True):
             pd.testing.assert_frame_equal(want, got, rtol=1e-12, atol=1e-13)
@@ -294,7 +320,47 @@ class TestDetectorSpherical:
         stream.close()
         assert not list(tmp_path.iterdir())
 
+    def test_inline_batch_uses_full_workspace(self, monkeypatch):
+        # At two workers, 7,000 rows exceed the transport limit, and the kernel
+        # needs more than the 1.5 MiB worker share. Both fit in the 4 MiB call.
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
+        monkeypatch.setattr(spherical, "_AUTO_WORKER_SHARE", 2 << 20)
+        x = np.random.default_rng(32).normal(size=(7000, 2))
+        data = make_slide([(x, np.resize(["A", "B"], len(x)), "t")])
+        det = DetectorSpherical(quadrature_order=4, memory_budget_bytes="4 MiB").setup_data(data)
+        kw = {"features": ["A"], "pairs": [("A", "B")]}
+        (expected,) = det.iter_statistics(**kw, n_jobs=1)
+        (actual,) = det.iter_statistics(**kw)
+        pd.testing.assert_frame_equal(actual, expected)
+
+    @pytest.mark.parametrize("n_jobs", [-1, "auto"])
+    def test_short_run_divides_workspace_across_available_batches(self, n_jobs, monkeypatch):
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 32)
+        monkeypatch.setattr(spherical, "_AUTO_WORKER_SHARE", 2 << 20)
+        rng = np.random.default_rng(33)
+        tiny = (rng.normal(size=(20, 2)), ["A", "B"] * 10, "t")
+        large = (rng.normal(size=(7000, 2)), ["A", "B"] * 3500, "t")
+        det = DetectorSpherical(quadrature_order=4, memory_budget_bytes="64 MiB").setup_data(
+            make_slide([tiny] * 32 + [large]), cell_ordered=True
+        )
+        kw = {"features": ["A"], "pairs": [("A", "B")], "groupby": "type"}
+        (expected,) = det.iter_statistics(**kw, n_jobs=1)
+
+        # The large cell needs more than both the input and kernel shares for 32 workers.
+        pool_sizes = []
+        run_batches = spherical.ordered_batch_results
+
+        def tracked_pool(score, batches, jobs):
+            pool_sizes.append(jobs)
+            return run_batches(score, batches, jobs)
+
+        monkeypatch.setattr(spherical, "ordered_batch_results", tracked_pool)
+        (actual,) = det.iter_statistics(**kw, n_jobs=n_jobs)
+        assert pool_sizes == [2]
+        pd.testing.assert_frame_equal(actual, expected, rtol=1e-12, atol=1e-13)
+
     def test_parallel_worker_memory_error(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
         monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
         x = np.random.default_rng(23).normal(size=(800, 2))
         data = make_slide([(x, np.resize(["A", "other"], len(x)), "t")] * 3)
@@ -303,6 +369,8 @@ class TestDetectorSpherical:
         )
         with pytest.raises(MemoryError, match="Cell '0': Feature matrix"):
             list(det.iter_statistics(features="A", n_jobs=2))
+        with pytest.raises(MemoryError, match="fewer workers"):
+            det.compute_qstat(["A"], n_jobs=2, memory_budget_bytes="1 MiB")
         assert not list(tmp_path.iterdir())
 
     def test_spherical_workspace_limits(self, monkeypatch):
@@ -311,8 +379,6 @@ class TestDetectorSpherical:
             assert spherical._scoring_workspace(value, 64 << 20) == (1, 64 << 20, 0)
             assert spherical._scoring_workspace(value, 128 << 20) == (2, 48 << 20, 4 << 20)
         assert spherical._scoring_workspace(np.int64(15), 512 << 20)[0] == 8
-        with pytest.raises(MemoryError, match="fewer workers"):
-            spherical._scoring_workspace(2, 1 << 20)
         for invalid in [0, -2, True, 1.2, "2", "all"]:
             with pytest.raises(ValueError, match="n_jobs"):
                 spherical._scoring_workspace(invalid, 64 << 20)
@@ -368,7 +434,7 @@ class TestDetectorSpherical:
     def test_oversized_parallel_input_fails_before_submission(self, monkeypatch):
         monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
         x = np.random.default_rng(27).normal(size=(7000, 2))
-        data = make_slide([(x, np.resize(["A", "B"], len(x)), "t")])
+        data = make_slide([(x, np.resize(["A", "B"], len(x)), "t")] * 2)
         det = DetectorSpherical().setup_data(data, cell_ordered=True)
         with pytest.raises(MemoryError, match="7000 transcripts require 140000 packed bytes"):
             det.compute_qstat(["A"], n_jobs=2, memory_budget_bytes=4 << 20)

@@ -5,7 +5,7 @@ import warnings
 from collections import Counter
 from contextlib import closing
 from functools import partial
-from itertools import combinations, product
+from itertools import chain, combinations, islice, product
 
 import numpy as np
 import pandas as pd
@@ -22,13 +22,15 @@ from sonic.spherical._calibration import (
 from sonic.spherical._parallel import ordered_batch_results
 from sonic.statistics import apply_bh_correction
 from sonic.utils import (
+    _DEFAULT_CHUNK_BUDGET,
     _iter_unique_feature_pairs,
     _parse_memory_budget,
     _require_integer,
     resolve_parallelism,
 )
 
-_DEFAULT_MEMORY_BUDGET = 64 << 20
+_AUTO_WORKER_SHARE = 64 << 20
+_BATCH_BUDGET_DIVISOR = 16
 _BATCH_BYTES = 4 << 20
 _BATCH_CELLS = 32
 
@@ -53,25 +55,28 @@ def _scoring_workspace(n_jobs, budget):
         n_jobs,
         backend="matrix",
         n_tasks=pool_limit,
-        per_feat_bytes=min(_DEFAULT_MEMORY_BUDGET, budget),
+        per_feat_bytes=min(_AUTO_WORKER_SHARE, budget),
         budget_bytes=budget,
     )
     if jobs == 1:
         return jobs, budget, 0
     share = budget // jobs
     # Reserve a quarter for two queued batches per worker and their transport copies.
-    batch_limit = share // 16
+    batch_limit = share // _BATCH_BUDGET_DIVISOR
     kernel_bytes = share - 4 * batch_limit
-    if kernel_bytes < 1 << 20:
-        raise MemoryError(
-            f"memory_budget_bytes={budget} leaves {kernel_bytes} kernel bytes per worker "
-            f"with n_jobs={jobs}; each kernel needs at least 1 MiB. Use fewer workers "
-            "or increase memory_budget_bytes."
-        )
     return jobs, kernel_bytes, batch_limit
 
 
-def _freeze_names(batch):
+def _prepare_pool_batch(batch, *, batch_limit):
+    # A cell larger than the batching target always travels alone.
+    cell = batch[0]
+    nbytes = cell._rows.nbytes
+    if nbytes > batch_limit:
+        raise MemoryError(
+            f"Cell {cell.cell_id!r}: {len(cell)} transcripts require {nbytes} packed "
+            f"bytes, exceeding the parallel input allowance of {batch_limit} bytes. "
+            "Use fewer workers or increase memory_budget_bytes."
+        )
     # The reader appends to its shared dictionary as it advances. Snapshot it once
     # per batch before the executor's feeder thread starts serializing the cells.
     names = batch[-1]._names.copy()
@@ -86,22 +91,47 @@ def _cell_batches(cells, batch_limit):
     size = 0
     for cell in cells:
         nbytes = cell._rows.nbytes
-        if nbytes > batch_limit:
-            raise MemoryError(
-                f"Cell {cell.cell_id!r}: {len(cell)} transcripts require {nbytes} packed "
-                f"bytes, exceeding the parallel input allowance of {batch_limit} bytes. "
-                "Use fewer workers or increase memory_budget_bytes."
-            )
         if batch and size + nbytes > target:
-            yield _freeze_names(batch)
+            yield batch
             batch, size = [], 0
         batch.append(cell)
         size += nbytes
         if size >= target or len(batch) >= _BATCH_CELLS:
-            yield _freeze_names(batch)
+            yield batch
             batch, size = [], 0
     if batch:
-        yield _freeze_names(batch)
+        yield batch
+
+
+def _scoring_inputs(cells, workspace, budget, *, automatic):
+    """Size the scoring pool against a bounded prefix of complete-cell batches."""
+    jobs, kernel_bytes, batch_limit = workspace
+    if jobs == 1:
+        return 1, budget, cells
+    batches = _cell_batches(cells, batch_limit)
+    first = []
+    # One input batch per worker fits in this fraction of the shared workspace.
+    # Detect a lone batch even when its single cell exceeds the transport allowance.
+    lookahead_bytes = budget // _BATCH_BUDGET_DIVISOR
+    for batch in islice(batches, jobs if automatic else 2):
+        first.append(batch)
+        lookahead_bytes -= sum(cell._rows.nbytes for cell in batch)
+        if len(first) > 1 and lookahead_bytes < 0:
+            break
+    if len(first) < 2:
+        return 1, budget, chain.from_iterable(first)
+    if automatic and len(first) < jobs and lookahead_bytes >= 0:
+        # The stream ended early. Keep its batch boundaries and divide the budget
+        # across the workers that will actually receive those batches.
+        jobs, kernel_bytes, batch_limit = _scoring_workspace(len(first), budget)
+    if kernel_bytes < 1 << 20:
+        raise MemoryError(
+            f"memory_budget_bytes={budget} leaves {kernel_bytes} kernel bytes per worker "
+            f"with n_jobs={jobs}; each kernel needs at least 1 MiB. Use fewer workers "
+            "or increase memory_budget_bytes."
+        )
+    prepare = partial(_prepare_pool_batch, batch_limit=batch_limit)
+    return jobs, kernel_bytes, map(prepare, chain(first, batches))
 
 
 def _requested_feature_names(values):
@@ -164,7 +194,7 @@ class DetectorSpherical(Detector):
         Number of radial frequency points for numerical integration. With
         ``None``, each cell's kernel selects the number from its largest
         distance to the origin and the bandwidth.
-    memory_budget_bytes : int or str, default 67108864
+    memory_budget_bytes : int or str, default 2147483648 (2 GiB)
         Default scoring workspace across workers. Supply bytes or a size such as
         ``"256 MiB"`` (minimum 1 MiB).
         Also bounds the reader's buffered transcript rows. Input partitions,
@@ -192,7 +222,7 @@ class DetectorSpherical(Detector):
         bandwidth=1.5,
         order_weights=(0.50, 0.35, 0.15),
         quadrature_order=None,
-        memory_budget_bytes: int | str = _DEFAULT_MEMORY_BUDGET,
+        memory_budget_bytes: int | str = _DEFAULT_CHUNK_BUDGET,
     ):
         budget = _spherical_budget(memory_budget_bytes)
         super().__init__(
@@ -288,7 +318,7 @@ class DetectorSpherical(Detector):
         pairs=(),
         groupby=None,
         return_pval=True,
-        n_jobs=1,
+        n_jobs: int | str = -1,
         memory_budget_bytes: int | str | None = None,
     ):
         """Yield Q and R results one cell or group at a time.
@@ -307,7 +337,7 @@ class DetectorSpherical(Detector):
         return_pval : bool, default True
             Include ``P_value`` and ``P_adj``. Apply the Benjamini-Hochberg
             correction separately for Q and R within each cell or group.
-        n_jobs : int or {"auto"}, default 1
+        n_jobs : int or {"auto"}, default -1
             Number of processes for complete-cell scoring. Use a positive integer,
             -1 or "auto". Automatic selection accounts for CPUs and kernel workspace.
         memory_budget_bytes : int or str, optional
@@ -350,7 +380,15 @@ class DetectorSpherical(Detector):
             }
         )
         with closing(
-            self._frames(features, pairs, groupby, return_pval, budget, workspace)
+            self._frames(
+                features,
+                pairs,
+                groupby,
+                return_pval,
+                budget,
+                workspace,
+                automatic=n_jobs in (-1, "auto"),
+            )
         ) as frames:
             for frame in frames:
                 if return_pval and pending_warnings and not frame.empty:
@@ -360,28 +398,30 @@ class DetectorSpherical(Detector):
                             warnings.warn(message, RuntimeWarning, stacklevel=2)
                 yield frame
 
-    def _frames(self, features, pairs, groupby, return_pval, budget, workspace):
+    def _frames(self, features, pairs, groupby, return_pval, budget, workspace, *, automatic):
         """Yield one frame per cell, or per annotation group when ``groupby`` is set.
 
         With ``return_pval=True``, apply Benjamini-Hochberg FDR correction within
         each frame, separately across genes for Q and across gene pairs for R.
         Only finite p-values enter each correction.
         """
-        jobs, kernel_bytes, batch_limit = workspace
         options = dict(self._reader)
         reader_limit = _spherical_budget(options.get("memory_budget_bytes", budget))
         options["memory_budget_bytes"] = min(reader_limit, budget)
-        kernel_params = dict(self.kernel_params_, memory_budget_bytes=kernel_bytes)
         if groupby is not None:
             options["annotations"] = tuple(dict.fromkeys((*options["annotations"], groupby)))
         settings = self._settings(groupby)
         grouped = {}
         group_sizes = Counter()
         with closing(iter_spatial_cells(self._source, **options)) as cells:
+            jobs, kernel_bytes, inputs = _scoring_inputs(
+                cells, workspace, budget, automatic=automatic
+            )
+            kernel_params = dict(self.kernel_params_, memory_budget_bytes=kernel_bytes)
             if jobs == 1:
                 yield from self._score_cells(
                     kernel_params,
-                    cells,
+                    inputs,
                     features,
                     pairs,
                     settings,
@@ -392,10 +432,7 @@ class DetectorSpherical(Detector):
             else:
                 # Ship only kernel settings and the panel. SpatialData stays in the reader.
                 score = partial(_score_batch, kernel_params, features, pairs, settings, return_pval)
-                with (
-                    closing(_cell_batches(cells, batch_limit)) as batches,
-                    closing(ordered_batch_results(score, batches, jobs)) as results,
-                ):
+                with closing(ordered_batch_results(score, inputs, jobs)) as results:
                     for frames, partial_states, sizes in results:
                         yield from frames
                         group_sizes.update(sizes)
@@ -559,7 +596,7 @@ class DetectorSpherical(Detector):
         *,
         groupby=None,
         return_pval=True,
-        n_jobs=1,
+        n_jobs: int | str = -1,
         memory_budget_bytes: int | str | None = None,
     ):
         """Test each gene for spatial localization within cells.
@@ -574,7 +611,7 @@ class DetectorSpherical(Detector):
         return_pval : bool, default True
             Include the upper-tail ``P_value`` and its Benjamini-Hochberg
             adjustment (``P_adj``) across genes within each cell or group.
-        n_jobs : int or {"auto"}, default 1
+        n_jobs : int or {"auto"}, default -1
             Number of processes for complete-cell scoring. Use a positive integer,
             -1 or "auto". Automatic selection accounts for CPUs and kernel workspace.
         memory_budget_bytes : int or str, optional
@@ -607,7 +644,7 @@ class DetectorSpherical(Detector):
         pairs=None,
         groupby=None,
         return_pval=True,
-        n_jobs=1,
+        n_jobs: int | str = -1,
         memory_budget_bytes: int | str | None = None,
     ):
         """Test whether two genes have related spatial patterns within cells.
@@ -629,7 +666,7 @@ class DetectorSpherical(Detector):
         return_pval : bool, default True
             Include the two-sided ``P_value`` and its Benjamini-Hochberg
             adjustment (``P_adj``) across pairs within each cell or group.
-        n_jobs : int or {"auto"}, default 1
+        n_jobs : int or {"auto"}, default -1
             Number of processes for complete-cell scoring. Use a positive integer,
             -1 or "auto". Automatic selection accounts for CPUs and kernel workspace.
         memory_budget_bytes : int or str, optional

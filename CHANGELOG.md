@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `plot()` to view expression, filtered values, and contributions.
 
 ### Changed
+- Spherical Q/R scoring now defaults to `n_jobs=-1` and a shared 2 GiB
+  workspace. Use `n_jobs=1` inside an existing process pool. Single-batch
+  calls avoid process startup. Grid R now accepts keyword-only `n_jobs` to
+  distribute X-feature batches, and grid Q spells its automatic default `-1`.
 - DF, DF-norm, coherence, and coherency L2 tests now default to deterministic
   rotation. P-values and BH calls can change. For Gaussian plug-in calibration,
   replace `null="analytic"` with `null="plugin"` in L2 calls. Covariance defaults

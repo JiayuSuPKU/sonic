@@ -148,6 +148,18 @@ class TestSpatialDataReader:
         )
         np.testing.assert_allclose(measured.power, manual.power)
 
+    @pytest.mark.parametrize("backed", [False, True])
+    def test_selected_cell_and_qv_across_partitions(self, slide, backed, tmp_path):
+        source = slide
+        if backed:
+            source = tmp_path / "s.zarr"
+            slide.write(source)
+        (cell,) = iter_spatial_cells(
+            source, cell_ids=["a"], origin_columns=["cx", "cy"], qv_key="qv"
+        )
+        assert cell.cell_id == "a"
+        assert cell.transform_input()["labels"].tolist() == ["A", "B"]
+
     def test_cell_spanning_reader_blocks_stays_in_memory(self, tmp_path):
         n = 4100
         points = PointsModel.parse(

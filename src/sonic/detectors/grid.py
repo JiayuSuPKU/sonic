@@ -7,6 +7,7 @@ warnings.filterwarnings("ignore", category=FutureWarning, message=".*legacy Dask
 warnings.filterwarnings("ignore", category=UserWarning, message=".*pkg_resources is deprecated.*")
 
 import logging
+from contextlib import nullcontext
 from typing import Any
 
 import numpy as np
@@ -15,6 +16,7 @@ import scipy.fft
 import spatialdata as sd
 from joblib import Parallel, delayed
 from scipy.stats import norm
+from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
 from sonic._rasterize import _mean_fill_missing
@@ -442,6 +444,7 @@ class DetectorGrid(Detector):
         workers: int | str | None,
         *,
         budget_bytes: int | None = None,
+        features_per_job: int = 1,
     ) -> tuple[int, int]:
         """Balance outer batches and transform threads using the shared policy."""
         from sonic.utils import resolve_parallelism
@@ -451,7 +454,11 @@ class DetectorGrid(Detector):
             workers,
             backend="fft",
             n_tasks=n_batches,
-            per_feat_bytes=_chunk_parameters(self.kernel_)[1] if budget_bytes is not None else None,
+            per_feat_bytes=(
+                features_per_job * _chunk_parameters(self.kernel_)[1]
+                if budget_bytes is not None
+                else None
+            ),
             budget_bytes=budget_bytes if budget_bytes is not None else _DEFAULT_CHUNK_BUDGET,
         )
 
@@ -523,7 +530,7 @@ class DetectorGrid(Detector):
     def compute_qstat(
         self,
         features: list[str] | None = None,
-        n_jobs: int | str = "auto",
+        n_jobs: int | str = -1,
         workers: int | str | None = "auto",
         return_pval: bool = True,
         chunk_size: int | str = "auto",
@@ -543,7 +550,7 @@ class DetectorGrid(Detector):
         features : list of str, optional
             Feature names to analyze. ``None`` uses all features that pass
             the ``min_count`` filter from :meth:`setup_data`.
-        n_jobs : int or ``'auto'``, default ``'auto'``
+        n_jobs : int or ``'auto'``, default -1
             Joblib workers over feature batches. With automatic chunks, ``'auto'``
             limits jobs to fit at least one feature each in the workspace budget,
             then balances against ``workers`` — see :meth:`_auto_schedule`.
@@ -707,6 +714,7 @@ class DetectorGrid(Detector):
         workers: int | str | None = "auto",
         show_progress: bool = True,
         *,
+        n_jobs: int | str = -1,
         memory_budget_bytes: int | str = _DEFAULT_CHUNK_BUDGET,
     ) -> pd.DataFrame:
         """
@@ -734,17 +742,20 @@ class DetectorGrid(Detector):
             Y-features per batch (reuses the pre-computed ``K @ Y`` block).
             ``'auto'`` uses ``memory_budget_bytes`` via
             :meth:`_auto_chunk_size`.
+        n_jobs : int or ``'auto'``, default -1
+            Maximum outer jobs over X-feature batches. Automatic jobs share the
+            workspace while preserving the serial batch size for FFT reuse.
+            Set to 1 to process the batches sequentially.
         workers : int, ``'auto'``, or None, default ``'auto'``
-            Threads for scipy.fft inside the embedding pass. ``'auto'`` gives
-            each FFT up to four threads; the R-test loop is sequential over
-            X/Y chunk pairs. Explicit counts override the measured cap.
+            Threads for scipy.fft within each job. Automatic scheduling balances
+            available cores between outer jobs and up to four threads per FFT.
         show_progress : bool, default True
             Show a tqdm progress bar over X chunks.
         memory_budget_bytes : int or str, default 2147483648 (2 GiB)
             Bytes or a size string, e.g. ``"512 MB"`` or ``"2 GiB"``. Units are
             case-insensitive: GB uses powers of 1000, GiB powers of 1024.
             Positive estimated batch-workspace budget for ``chunk_size='auto'``.
-            The outer loop is sequential. Excludes stored inputs, kernels and
+            The budget is shared across outer jobs. Excludes stored inputs, kernels and
             retained results; not a total-process memory limit. Explicit chunk
             sizes bypass sizing.
 
@@ -757,20 +768,19 @@ class DetectorGrid(Detector):
             BH correction includes only cross-feature pairs. Use Q-tests for
             single-feature spatial variability.
         """
-        import gc  # Garbage collector
-
         memory_budget_bytes = _parse_memory_budget(memory_budget_bytes)
         self._require_setup()
         raster_layer = self.sdata[self._img_key]
         table_name = self._table_name
         _, ny, nx = raster_layer.shape
 
+        auto_chunk = chunk_size == "auto"
         if isinstance(chunk_size, str):
             if chunk_size != "auto":
                 raise ValueError(f"chunk_size must be 'auto' or int, got {chunk_size!r}.")
             chunk_size = self._auto_chunk_size(budget_bytes=memory_budget_bytes)
-        _, workers = self._auto_schedule(1, 1, workers)
-        self.kernel_.workers = workers
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be positive.")
 
         # 2. Resolve Features
         all_features = raster_layer.coords["c"].values
@@ -787,6 +797,20 @@ class DetectorGrid(Detector):
         features_x = self._filter_features(features_x, table_name)
         if mode == "bipartite":
             features_y = self._filter_features(features_y, table_name)
+
+        n_batches = max(1, (len(features_x) + chunk_size - 1) // chunk_size)
+        # Each extra X batch recomputes the Y embeddings. Give automatic jobs room
+        # for a full batch before using additional outer workers.
+        n_jobs, workers = self._auto_schedule(
+            n_batches,
+            n_jobs,
+            workers,
+            budget_bytes=memory_budget_bytes if auto_chunk else None,
+            features_per_job=chunk_size,
+        )
+        self.kernel_.workers = workers
+        if auto_chunk and n_jobs > 1:
+            chunk_size = self._auto_chunk_size(n_jobs=n_jobs, budget_bytes=memory_budget_bytes)
 
         # 3. Prepare Batches
         chunks_x = np.array_split(features_x, np.ceil(len(features_x) / chunk_size))
@@ -810,11 +834,9 @@ class DetectorGrid(Detector):
             )
             sigma = np.sqrt(_r_null_variance(null_kernel))
         spectral_sign = np.sign(self.kernel_.eigenvalues())
-        results_list = []
 
-        # 5. Block Iteration
-        x_iter = tqdm(chunks_x, desc="Processing X chunks") if show_progress else chunks_x
-        for i, batch_x_names in enumerate(x_iter):
+        def score_x_chunk(i, batch_x_names):
+            results = []
             # Load Embeddings X (High Memory Usage)
             embeddings_x = self._compute_batch_spectral_embeddings(
                 raster_layer, batch_x_names, observed=observed
@@ -878,15 +900,20 @@ class DetectorGrid(Detector):
                     batch_df["Z_score"] = z_scores
                     batch_df["P_value"] = p_vals
 
-                results_list.append(batch_df)
+                results.append(batch_df)
 
                 # Explicit cleanup for Y
                 if not (mode == "symmetric" and i == j):
                     del embeddings_y
 
-            # Explicit cleanup for X
-            del embeddings_x
-            gc.collect()  # Force memory release before next big load
+            return results
+
+        x_iter = tqdm(chunks_x, desc="Processing X chunks") if show_progress else chunks_x
+        with threadpool_limits(limits=1, user_api="blas") if n_jobs > 1 else nullcontext():
+            batches = Parallel(n_jobs=n_jobs, prefer="threads")(
+                delayed(score_x_chunk)(i, names) for i, names in enumerate(x_iter)
+            )
+        results_list = [frame for batch in batches for frame in batch]
 
         # 6. Finalize
         if not results_list:

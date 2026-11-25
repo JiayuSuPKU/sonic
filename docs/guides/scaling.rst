@@ -35,19 +35,31 @@ See :doc:`/guides/kernels` for the corresponding kernel choices.
 Use the high-level defaults
 ---------------------------
 
-For pattern detection, ``n_jobs=-1`` uses the available CPU cores and
-``chunk_size="auto"`` limits temporary feature batches:
+Grid, irregular and spherical Q/R calls accept ``return_pval``, ``n_jobs``
+(default ``-1``) and ``memory_budget_bytes`` (default 2 GiB). Use keyword
+arguments for features across detectors. Irregular Q also accepts a source
+as its first positional argument.
 
 .. code-block:: python
 
    q_results = detector.compute_qstat(
-       n_jobs=-1,
-       chunk_size="auto",
+       features=["GeneA", "GeneB"], n_jobs=-1, memory_budget_bytes="2 GiB",
    )
 
-Use the same controls for the R-test. Restrict ``features_x`` and
-``features_y`` before increasing parallelism: an all-pairs R-test grows much
-faster than a Q-test over the same genes.
+For R, use ``features_x`` and optionally ``features_y``. Spherical R requires
+a panel or explicit ``pairs`` and tests distinct genes within each cell.
+Use its ``groupby`` option for cell-type results, or ``iter_statistics`` for
+Q and R in one pass. Grid and irregular matrix Q tables index rows by feature.
+Irregular NUFFT and spherical Q tables have a ``Feature`` column. Spherical
+rows also identify the cell or group.
+
+Grid and irregular detectors schedule feature batches. Grid R shares each
+X embedding across its Y batches. With automatic chunking, automatic grid R
+jobs preserve the serial batch size to avoid repeating Y transforms. Explicit
+positive job counts can use smaller batches. Irregular NUFFT R processes batches serially
+and uses ``workers`` for transform threads. Spherical detection schedules
+complete cells and shares the scoring budget across processes. Its constructor
+can set a different budget for subsequent calls. See :doc:`/guides/spherical`.
 
 Fourier detectors balance job-level parallelism with FFT/NUFFT threads:
 

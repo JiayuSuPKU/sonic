@@ -310,8 +310,9 @@ def iter_spatial_cells(  # noqa: C901
     # Allow 512 bytes per input row to account for temporary arrays during conversion.
     block_rows = max(1, memory_budget_bytes // 512)
     columns = [*axes, cell_key, feature_key] + ([qv_key] if qv_key else [])
+    # Bound decoder and coordinate-conversion batches independently of the packed-cell buffer.
     frames = _iter_transcript_frames(
-        source, points, points_key, columns, block_rows, requested, cell_key
+        source, points, points_key, columns, min(block_rows, 1 << 16), requested, cell_key
     )
     # Each fragment holds one cell's rows from one input batch.
     # All batches share the same list of feature names so each code keeps its meaning.
@@ -327,7 +328,8 @@ def iter_spatial_cells(  # noqa: C901
         min_qv,
         dtype,
         feature_names,
-        requested,
+        # The Parquet scanner has already selected the requested cell IDs.
+        None if isinstance(source, (str, Path)) else requested,
     )
     if valid_origins is not None:
         fragments = ((index, rows) for index, rows in fragments if valid_origins[index])

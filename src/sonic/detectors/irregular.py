@@ -852,7 +852,7 @@ class DetectorIrregular(Detector):
         self,
         source: str = "var",
         features: list[str] | None = None,
-        n_jobs: int = -1,
+        n_jobs: int | str = -1,
         layer: str | None = None,
         return_pval: bool = True,
         chunk_size: int | str = "auto",
@@ -874,8 +874,8 @@ class DetectorIrregular(Detector):
             Feature source: 'var' (genes) or 'obs' (metadata columns).
         features : Optional[List[str]]
             Feature names to test. If None, tests all features in source.
-        n_jobs : int, default -1
-            Maximum parallel jobs. Negative counts also limit jobs to the automatic
+        n_jobs : int or {"auto"}, default -1
+            Maximum parallel jobs. "auto" is equivalent to -1. Negative counts also limit jobs to the automatic
             chunk workspace budget; -1 requests all cores. Use 1 for sequential.
         layer : Optional[str]
             If source='var', which layer to use (e.g., 'raw', 'log1p'). If None, uses .X.
@@ -1046,7 +1046,7 @@ class DetectorIrregular(Detector):
         features_x: list[str] | None = None,
         features_y: list[str] | None = None,
         source: str = "var",
-        n_jobs: int = -1,
+        n_jobs: int | str = -1,
         layer: str | None = None,
         return_pval: bool = True,
         chunk_size: int | str = "auto",
@@ -1071,7 +1071,7 @@ class DetectorIrregular(Detector):
             If provided, computes all X vs Y pairs (bipartite mode).
         source : str, default 'var'
             Feature source: 'var' (genes) or 'obs' (metadata columns).
-        n_jobs : int, default -1
+        n_jobs : int or {"auto"}, default -1
             Maximum parallel jobs for matrices. Negative counts also limit jobs to
             the automatic chunk workspace budget; -1 requests all cores. NUFFT
             R-tests use one outer job and parallelize only their transforms.

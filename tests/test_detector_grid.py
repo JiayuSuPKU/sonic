@@ -506,8 +506,7 @@ class TestDetectorGridStatistic(unittest.TestCase):
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("solver", ["fft2", "rfft2"])
 @pytest.mark.parametrize("masked", [False, True])
-def test_constant_grid_features_have_no_q_or_r_signal(dtype, solver, masked, monkeypatch):
-    monkeypatch.setattr("gc.collect", lambda: None)
+def test_constant_grid_features_have_no_q_or_r_signal(dtype, solver, masked):
     yy, xx = np.indices((16, 16))
     observed = (xx < 16 * 0.7) & (yy > 16 * 0.1) if masked else np.ones((16, 16), bool)
     values = np.array(
@@ -660,11 +659,9 @@ def test_masked_grid_q_rejects_mismatched_feature_masks():
 @pytest.mark.parametrize("solver", ["fft2", "rfft2"])
 @pytest.mark.parametrize("method", ["gaussian", "car", "moran"])
 @pytest.mark.parametrize("masked", [False, True])
-def test_grid_detector_r_matches_standalone(shape, solver, method, masked, monkeypatch):
+def test_grid_detector_r_matches_standalone(shape, solver, method, masked):
     from sonic.kernels import MatrixKernel
 
-    # This checks numerical parity, not the production memory-cleanup policy.
-    monkeypatch.setattr("gc.collect", lambda: None)
     yy, xx = np.indices(shape)
     data = np.array(
         [
@@ -712,8 +709,7 @@ def test_grid_detector_r_matches_standalone(shape, solver, method, masked, monke
 
 
 @pytest.mark.parametrize("chunk_size", [1, 2])
-def test_grid_r_rejects_mismatched_feature_masks(chunk_size, monkeypatch):
-    monkeypatch.setattr("gc.collect", lambda: None)
+def test_grid_r_rejects_mismatched_feature_masks(chunk_size):
     data = np.random.default_rng(2).normal(size=(2, 8, 8))
     data[1, 0, 0] = np.nan
     names = ["x", "y"]
@@ -728,10 +724,9 @@ def test_grid_r_rejects_mismatched_feature_masks(chunk_size, monkeypatch):
 
 
 @pytest.mark.parametrize("bipartite", [False, True])
-def test_grid_r_self_pairs_and_kernel_scale(bipartite, monkeypatch):
+def test_grid_r_self_pairs_and_kernel_scale(bipartite):
     from sonic.statistics import apply_bh_correction
 
-    monkeypatch.setattr("gc.collect", lambda: None)
     data = np.random.default_rng(140).normal(size=(4, 8, 8))
     names = ["a", "b", "c", "d"]
     sdata = MockSpatialData("cells", MockTable(data.reshape(4, -1).T, names))
@@ -770,7 +765,6 @@ def test_auto_chunk_uses_memory_override_and_resolved_jobs(monkeypatch, test, n_
     import sonic.utils as utils
 
     monkeypatch.setattr(utils.os, "cpu_count", lambda: 8)
-    monkeypatch.setattr("gc.collect", lambda: None)
     seen = []
     original = utils.auto_chunk_size
     budget = 64 * 64 * 4
@@ -797,7 +791,23 @@ def test_auto_chunk_uses_memory_override_and_resolved_jobs(monkeypatch, test, n_
         assert len(result) == 20
         assert seen == [(1, budget, 4), (4, budget, 1)]
     else:
-        result = detector.compute_rstat(names[:4], **kwargs)
-        assert len(result) == 10
-        assert seen == [(1, budget, 4)]
+        with patch.object(
+            detector,
+            "_compute_batch_spectral_embeddings",
+            wraps=detector._compute_batch_spectral_embeddings,
+        ) as embed:
+            result = detector.compute_rstat(names, n_jobs=n_jobs, **kwargs)
+        assert len(result) == 210
+        feature_ffts = sum(len(call.args[1]) for call in embed.call_args_list)
+        if n_jobs == 4:
+            assert seen == [(1, budget, 4), (4, budget, 1)]
+            assert feature_ffts == 210
+        else:
+            assert seen == [(1, budget, 4)]
+            assert feature_ffts == 60  # Five X batches, 15 triangular blocks of four genes.
+        serial = detector.compute_rstat(names, n_jobs=1, **kwargs)
+        keys = ["Feature_1", "Feature_2"]
+        pd.testing.assert_frame_equal(
+            result.set_index(keys).sort_index(), serial.set_index(keys).sort_index()
+        )
     assert detector.kernel_.workers == 2

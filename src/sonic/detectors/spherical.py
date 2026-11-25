@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import closing
 from functools import partial
 from itertools import chain, combinations, islice, product
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -20,6 +21,7 @@ from sonic.spherical._calibration import (
     FixedCountSum,
 )
 from sonic.spherical._parallel import ordered_batch_results
+from sonic.spherical.data import _DEFAULT_MIN_QV
 from sonic.statistics import apply_bh_correction
 from sonic.utils import (
     _DEFAULT_CHUNK_BUDGET,
@@ -345,6 +347,7 @@ class DetectorSpherical(Detector):
         pairs=(),
         groupby=None,
         return_pval=True,
+        for_aggregation: bool = False,
         n_jobs: int | str = -1,
         memory_budget_bytes: int | str | None = None,
     ):
@@ -364,6 +367,11 @@ class DetectorSpherical(Detector):
         return_pval : bool, default True
             Include ``P_value`` and ``P_adj``. Apply the Benjamini-Hochberg
             correction separately for Q and R within each cell or group.
+        for_aggregation : bool, default False
+            Include the inputs for aggregate_statistics(). Requires per-cell
+            results and p-values. Retain empty cells and preserve frame metadata
+            when passing or collecting this stream. With zero retained cells,
+            yield one empty frame carrying the run settings.
         n_jobs : int or {"auto"}, default -1
             Number of processes for complete-cell scoring. Use a positive integer,
             -1 or "auto". Automatic selection accounts for CPUs and kernel workspace.
@@ -388,6 +396,8 @@ class DetectorSpherical(Detector):
         after the reader has processed all cells.
         """
         self._require_setup()
+        if for_aggregation and (groupby is not None or not return_pval):
+            raise ValueError("for_aggregation requires per-cell results with return_pval=True")
         budget = (
             self.kernel_params_["memory_budget_bytes"]
             if memory_budget_bytes is None
@@ -396,7 +406,7 @@ class DetectorSpherical(Detector):
         workspace = _scoring_workspace(n_jobs, budget)
         features = None if features is None else _requested_feature_names(features)
         pairs = list(_iter_unique_feature_pairs(pairs, normalize_pair=_requested_feature_names))
-        if features == [] and not pairs:
+        if features == [] and not pairs and not for_aggregation:
             return
         pending_warnings = (
             {"concentrated_sites": CONCENTRATED_SITES_WARNING}
@@ -406,6 +416,8 @@ class DetectorSpherical(Detector):
                 "dominant_singleton": DOMINANT_SINGLETON_WARNING,
             }
         )
+        run_id = uuid4().hex if for_aggregation else None
+        settings = self._settings(None) if for_aggregation else None
         with closing(
             self._frames(
                 features,
@@ -415,17 +427,37 @@ class DetectorSpherical(Detector):
                 budget,
                 workspace,
                 automatic=n_jobs in (-1, "auto"),
+                for_aggregation=for_aggregation,
             )
         ) as frames:
+            empty_run = True
             for frame in frames:
+                empty_run = False
+                if for_aggregation:
+                    frame.attrs.update(run_id=run_id, spherical=settings)
                 if return_pval and pending_warnings and not frame.empty:
                     for status in frame.status.unique():
                         message = pending_warnings.pop(status, None)
                         if message is not None:
                             warnings.warn(message, RuntimeWarning, stacklevel=2)
                 yield frame
+            if for_aggregation and empty_run:
+                frame = pd.DataFrame()
+                frame.attrs.update(run_id=run_id, spherical=settings, cell_record=None)
+                yield frame
 
-    def _frames(self, features, pairs, groupby, return_pval, budget, workspace, *, automatic):
+    def _frames(
+        self,
+        features,
+        pairs,
+        groupby,
+        return_pval,
+        budget,
+        workspace,
+        *,
+        automatic,
+        for_aggregation,
+    ):
         """Yield one frame per cell, or per annotation group when ``groupby`` is set.
 
         With ``return_pval=True``, apply Benjamini-Hochberg FDR correction within
@@ -441,6 +473,9 @@ class DetectorSpherical(Detector):
         if groupby is not None:
             options["annotations"] = tuple(dict.fromkeys((*options["annotations"], groupby)))
         settings = self._settings(groupby)
+        # When for_aggregation, the frame also records per-cell null info for later regrouping.
+        if for_aggregation:
+            settings["_for_aggregation"] = True
         grouped = {}
         group_sizes = Counter()
         with closing(iter_spatial_cells(self._source, **options)) as cells:
@@ -489,48 +524,76 @@ class DetectorSpherical(Detector):
         """Stream cell frames or update group accumulators using one kernel per cell."""
         groupby = settings["groupby"]
         min_gene_count = settings["min_gene_count"]
-        aggregate = groupby is not None
+        sum_by_group = groupby is not None
+        include_regrouping_data = settings.get("_for_aggregation", False)
         for cell in cells:
             group = cell.cell_id if groupby is None else cell.annotations[groupby]
             if pd.isna(group):
                 raise ValueError(f"Missing group annotation {groupby!r} for cell {cell.cell_id!r}")
             # Per-cell tests start fresh. Cells in a group share one dictionary of accumulators.
             # states[key] is a FixedCountSum for one Q or R test, keyed by (gene, None) or (gene, partner).
-            states = grouped.setdefault(group, {}) if aggregate else {}
-            if aggregate:
+            states = grouped.setdefault(group, {}) if sum_by_group else {}
+            if sum_by_group:
                 group_sizes[group] += 1
             counts = cell.feature_counts()
             tests = _scorable_tests(
-                counts, len(cell), features, pairs, min_gene_count, states, aggregate, return_pval
+                counts,
+                len(cell),
+                features,
+                pairs,
+                min_gene_count,
+                states,
+                sum_by_group,
+                return_pval,
             )
-            if not tests and (aggregate or not states):
+            if not tests and (sum_by_group or not states) and not include_regrouping_data:
                 continue
             # Compute the cell's Q or R tests as well as useful diagnostics.
-            diagnostic = cls._add_cell(kernel_params, cell, tests, states)
-            if not aggregate:
+            diagnostic = cls._add_cell(
+                kernel_params, cell, tests, states, save_shape=include_regrouping_data
+            )
+            if not sum_by_group:
                 # Expand each accumulator into one row per test.
+                shape = diagnostic.pop("null_shape", None)
                 rows = cls._rows(states, cell.cell_id, None, 1)
                 for row in rows:
                     row.update(diagnostic)
                     row["n_molecules"] = len(cell)
                     row["count_1"] = int(counts.get(row["Feature_1"], 0))
                     row["count_2"] = int(counts.get(row["Feature_2"], 0))
-                yield _spherical_result_frame(rows, return_pval, settings)
+                    if include_regrouping_data and row["test"] == "R":
+                        state = states[row["Feature_1"], row["Feature_2"]]
+                        row["null_variance_positive"], row["null_variance_negative"] = (
+                            state._gamma_moments[0, 1:]
+                        )
+                frame = _spherical_result_frame(rows, return_pval, settings)
+                if include_regrouping_data:
+                    frame.attrs["cell_record"] = (
+                        cell.cell_id,
+                        len(cell),
+                        diagnostic["effective_sites"],
+                        shape,
+                        len(frame),
+                    )
+                yield frame
 
     def _settings(self, groupby):
+        qv_key = self._reader.get("qv_key")
         return {
             "bandwidth": self.kernel_params_["bandwidth"],
             "order_weights": tuple(self.kernel_params_["order_weights"]),
             "quadrature_order": self.kernel_params_["quadrature_order"],
             "dimension": self._reader.get("dimension", 2),
             "origin_kind": self._reader.get("origin_kind", "nuclear"),
+            "qv_key": qv_key,
+            "min_qv": self._reader.get("min_qv", _DEFAULT_MIN_QV) if qv_key is not None else None,
             "min_cell_molecules": self.min_cell_molecules,
             "min_gene_count": self.min_gene_count,
             "groupby": groupby,
         }
 
     @staticmethod
-    def _add_cell(kernel_params, cell, tests, states):
+    def _add_cell(kernel_params, cell, tests, states, *, save_shape=False):
         """Add one cell's Q and R scores and fixed-count null moments to ``states``.
 
         The ``states`` dictionary maps ``(gene, None)`` for Q and ``(gene, partner)``
@@ -556,11 +619,14 @@ class DetectorSpherical(Detector):
                     other = None if partner is None else sums[lookup[partner]]
                     components = kernel._components(a, sums[lookup[gene]], b, other)
                     states[key].add(kernel, a, b, components, cell_id=cell.cell_id)
-            return {
+            diagnostic = {
                 "quadrature_order": kernel.quadrature_order if kernel is not None else None,
                 "active_orders": kernel.active_orders if kernel is not None else (),
                 "effective_sites": kernel.effective_sites if kernel is not None else np.nan,
             }
+            if save_shape:
+                diagnostic["null_shape"] = kernel._geometry[3] if kernel is not None else np.nan
+            return diagnostic
         except MemoryError as exc:
             raise MemoryError(f"Cell {cell.cell_id!r}: {exc}") from exc
 
@@ -591,27 +657,139 @@ class DetectorSpherical(Detector):
         yields no frames, return an empty table with its columns and settings.
         """
         frames = list(self.iter_statistics(**options))
+        return self._collected_frame(
+            frames, test, options["return_pval"], self._settings(options["groupby"])
+        )
+
+    @classmethod
+    def _collected_frame(cls, frames, test, return_pval, settings):
+        """Format streamed or reconstructed results with the public Q/R schema."""
         if frames:
             out = pd.concat(frames, ignore_index=True)
         else:
             empty = FixedCountSum(
                 int(test == "R"),
-                population=options["groupby"] is not None,
-                return_pval=options["return_pval"],
+                population=settings["groupby"] is not None,
+                return_pval=return_pval,
             )
             out = pd.DataFrame(
-                columns=self._rows({("", "" if test == "R" else None): empty}, None, None, 0)[0]
+                columns=cls._rows({("", "" if test == "R" else None): empty}, None, None, 0)[0]
             )
-            if options["return_pval"]:
+            if return_pval:
                 out["P_adj"] = np.nan
-            if options["groupby"] is None:
+            if settings["groupby"] is None:
                 out["quadrature_order"], out["active_orders"] = None, None
                 out["effective_sites"] = np.nan
-            out.attrs["spherical"] = self._settings(options["groupby"])
+        out.attrs["spherical"] = settings
+        if test is None:
+            return out
         out = out.rename(columns={"statistic": test})
         if test == "Q":
             out = out.drop(columns="Feature_2").rename(columns={"Feature_1": "Feature"})
         return out
+
+    def write_per_cell_statistics(
+        self, path, *, features=(), pairs=(), n_jobs=-1, memory_budget_bytes=None
+    ):
+        """Score Q genes and R pairs with one kernel per cell and save the results.
+
+        Parameters
+        ----------
+        path : str or pathlib.Path
+            New output directory. ``cells.parquet`` records all retained cells,
+            including those with zero tests. ``statistics.parquet`` contains the
+            per-cell scores, p-values, and calibration inputs for regrouping.
+        features : str, iterable of str, or None, default ()
+            Genes for Q. Use ``None`` for all genes passing the per-cell filters.
+            The empty default skips Q.
+        pairs : iterable of (str, str), default ()
+            Gene pairs for R. Give each pair of distinct genes once, in either
+            order. The empty default skips R.
+        n_jobs : int or {"auto"}, default -1
+            Number of processes for scoring complete cells. Use a positive
+            integer, or ``-1`` or ``"auto"`` to use the available CPUs and workspace.
+        memory_budget_bytes : int or str, optional
+            Total scoring workspace shared by workers, in bytes or as a size
+            string such as ``"2 GiB"``. Defaults to the detector's budget.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        FileExistsError
+            If the output directory or file already exists.
+        RuntimeError
+            If ``setup_data`` has not configured the transcript reader.
+
+        See Also
+        --------
+        iter_statistics : Stream per-cell Q and R results in memory.
+        aggregate_statistics : Regroup saved or streamed per-cell results.
+        """
+        from sonic.spherical._store import write_statistics
+
+        with closing(
+            self.iter_statistics(
+                features=features,
+                pairs=pairs,
+                for_aggregation=True,
+                n_jobs=n_jobs,
+                memory_budget_bytes=memory_budget_bytes,
+            )
+        ) as frames:
+            write_statistics(path, frames)
+
+    @classmethod
+    def aggregate_statistics(cls, source, *, groupby):
+        """Compute population Q and R tests from previously scored cells.
+
+        Parameters
+        ----------
+        source : str, os.PathLike, or iterable of pandas.DataFrame
+            Directory created by ``write_per_cell_statistics`` or frames from
+            ``iter_statistics(for_aggregation=True)``.
+            Pass frames from one run in their original order with metadata intact.
+        groupby : pandas.Series
+            Group labels indexed by unique cell ID. Supply a nonmissing label for
+            every retained cell, including cells with zero tests. Extra IDs are ignored.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per group and requested or observed test. ``test`` identifies
+            Q or R and ``statistic`` holds the summed score. ``n_cells_seen`` counts
+            all retained cells in the group and ``n_cells`` counts those eligible
+            for the test. ``P_value`` is upper-tail for Q and two-sided for R.
+            ``P_adj`` applies Benjamini-Hochberg separately to Q genes and R pairs
+            within each group.
+
+        Raises
+        ------
+        ValueError
+            If the labels do not cover the retained cells, cell IDs repeat, or
+            the input lacks consistent per-cell calibration data.
+
+        See Also
+        --------
+        iter_statistics : Produce per-cell frames for in-memory aggregation.
+        write_per_cell_statistics : Save per-cell results for later aggregation.
+        """
+        from sonic.spherical._store import aggregate_cells
+
+        settings, sizes, grouped = aggregate_cells(source, groupby)
+        frames = [
+            _spherical_result_frame(cls._rows(states, None, group, sizes[group]), True, settings)
+            for group, states in grouped.items()
+            if states
+        ]
+        frame = cls._collected_frame(frames, None, True, settings)
+        if frame.status.eq("high_variance_share_from_concentrated_cells").any():
+            warnings.warn(HIGH_VARIANCE_SHARE_WARNING, RuntimeWarning, stacklevel=2)
+        if frame.status.eq("dominant_singleton").any():
+            warnings.warn(DOMINANT_SINGLETON_WARNING, RuntimeWarning, stacklevel=2)
+        return frame
 
     def compute_qstat(
         self,

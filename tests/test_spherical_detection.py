@@ -825,6 +825,185 @@ class TestDetectorSpherical:
         assert np.isfinite(det.compute_qstat(["g0"], groupby="type").Q.iloc[0])
 
 
+class TestPerCellStatistics:
+    @pytest.mark.parametrize(
+        "features,pairs,n_jobs",
+        [
+            (None, (), 1),
+            ((), [("A", "B"), ("A", "absent"), ("B", "C")], 1),
+            (["A", "B", "absent"], [("B", "A"), ("A", "C"), ("C", "absent")], 2),
+        ],
+    )
+    def test_stream_and_store_match_joint_grouped_detector(
+        self, tmp_path, monkeypatch, features, pairs, n_jobs
+    ):
+        monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
+        monkeypatch.setattr("sonic.spherical._store._BATCH_ROWS", 3)
+        rng = np.random.default_rng(116)
+        mixed = rng.normal(size=(80, 2))
+        spike = 1 + rng.normal(0, 0.002, size=(80, 2))
+        spike[0] += 16
+        cells = [
+            (mixed, ["A"] * 21 + ["B"] * 59, "t"),
+            (spike, ["B"] * 79 + ["A"], "u"),
+            (spike, ["B"] * 79 + ["A"], "t"),
+            (spike, ["B"] * 79 + ["A"], "t"),
+            (mixed, ["A"] * 80, "t"),  # no qualifying Q test
+            (np.zeros((8, 2)), ["A", "B"] * 4, "t"),  # degenerate support
+            (np.eye(2), ["A", "B"], "v"),  # constant null
+            (
+                np.vstack((mixed[:25] - 4, mixed[:25] - 4, mixed[:30] + 4)),
+                ["A"] * 25 + ["B"] * 25 + ["C"] * 30,
+                "t",
+            ),  # positive R for A/B
+            (mixed[:1], ["A"], "w"),  # below the cell minimum
+        ]
+        slide = make_slide(cells)
+        detector = DetectorSpherical().setup_data(slide, min_cell_molecules=2)
+        store = tmp_path / "saved"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            options = {"features": features, "pairs": pairs, "n_jobs": n_jobs}
+            detector.write_per_cell_statistics(store, **options)
+            stream = list(detector.iter_statistics(**options, for_aggregation=True))
+            cell_scores = pd.concat(detector.iter_statistics(**options), ignore_index=True)
+        saved = pd.read_parquet(store / "statistics.parquet")
+        ordinary = [c for c in saved if c in cell_scores]
+        pd.testing.assert_frame_equal(saved[ordinary], cell_scores[ordinary], check_exact=False)
+        if pairs:
+            signed = saved.loc[
+                (saved.test == "R")
+                & saved.Feature_1.isin(["A", "B"])
+                & saved.Feature_2.isin(["A", "B"]),
+                "statistic",
+            ]
+            assert signed.min() < 0 < signed.max()
+        roster = pd.read_parquet(store / "cells.parquet")
+        assert list(roster.cell_id) == [str(i) for i in range(8)]
+        assert roster.loc[4, "n_rows"] == (0 if features is None else len(features)) + len(pairs)
+
+        for labels in ([c[2] for c in cells], ["all"] * len(cells)):
+            slide.tables["cells"].obs["regroup"] = labels
+            annot = slide.tables["cells"].obs["regroup"].iloc[::-1]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                expected = pd.concat(
+                    detector.iter_statistics(
+                        features=features, pairs=pairs, groupby="regroup", n_jobs=1
+                    ),
+                    ignore_index=True,
+                )
+                with monkeypatch.context() as m:
+                    m.setattr(
+                        spherical, "SphericalKernel", lambda *a, **kw: pytest.fail("rebuilt kernel")
+                    )
+                    m.setattr(
+                        spherical,
+                        "iter_spatial_cells",
+                        lambda *a, **kw: pytest.fail("read transcripts"),
+                    )
+                    for source in (store, iter(stream)):
+                        actual = DetectorSpherical.aggregate_statistics(source, groupby=annot)
+                        pd.testing.assert_frame_equal(expected, actual, rtol=2e-12, atol=1e-14)
+                        assert expected.attrs == actual.attrs
+                    if pairs and labels[1] == "u":
+                        exact = actual.query("group == 'u' and test == 'R' and n_cells == 1")
+                        assert "exact" in exact.calibration.values
+
+        with pytest.raises(ValueError, match="Missing group"):
+            DetectorSpherical.aggregate_statistics(store, groupby=annot.drop("4"))
+        with pytest.raises(ValueError, match="unique"):
+            DetectorSpherical.aggregate_statistics(store, groupby=pd.concat([annot, annot]))
+        with pytest.raises(ValueError, match="Duplicate cell ID"):
+            detector.aggregate_statistics([stream[0], stream[0]], groupby=annot)
+        with pytest.raises(ValueError, match="different detector runs"):
+            detector.aggregate_statistics(
+                [stream[0], next(detector.iter_statistics(**options, for_aggregation=True))],
+                groupby=annot,
+            )
+        with pytest.raises(ValueError, match="intact per-cell frames"):
+            detector.aggregate_statistics([cell_scores], groupby=annot)
+        with pytest.raises(FileExistsError):
+            detector.write_per_cell_statistics(store)
+
+    @pytest.mark.parametrize("options", [{"groupby": "type"}, {"return_pval": False}])
+    def test_require_per_cell_calibration(self, options):
+        slide = make_slide([(np.eye(2), ["A", "B"], "t")])
+        det = DetectorSpherical().setup_data(slide)
+        with pytest.raises(ValueError, match="for_aggregation requires"):
+            list(det.iter_statistics(features=None, for_aggregation=True, **options))
+
+    def test_numeric_cell_ids_round_trip_under_partition_like_path(self, tmp_path):
+        coords = np.random.default_rng(83).normal(size=(12, 2))
+        slide = make_slide([(coords, ["A", "B"] * 6, "t")])
+        points = slide.points["transcripts"]
+        points["cell_index"] = points["cell_index"].astype("int32")
+        obs = slide.tables["cells"].obs
+        obs["cell_index"] = np.array([0], dtype=np.int32)
+        det = DetectorSpherical().setup_data(slide)
+        store = tmp_path / "cell_id=abc" / "saved"
+        det.write_per_cell_statistics(store, features=None, n_jobs=1)
+        by_type = det.aggregate_statistics(store, groupby=obs.set_index("cell_index")["type"])
+        expected = pd.concat(
+            det.iter_statistics(features=None, groupby="type", n_jobs=1), ignore_index=True
+        )
+        assert expected.max_variance_cell_id.dtype == np.int32
+        pd.testing.assert_frame_equal(by_type, expected)
+
+    @pytest.mark.parametrize(
+        "options,expected_key,expected_cutoff,expected_count",
+        [
+            ({}, None, None, 12),
+            ({"min_qv": 30}, None, None, 12),
+            ({"qv_key": "quality"}, "quality", 20, 9),
+            ({"qv_key": "quality", "min_qv": 30}, "quality", 30, 6),
+        ],
+    )
+    def test_saved_transcript_quality_filter(
+        self, tmp_path, options, expected_key, expected_cutoff, expected_count
+    ):
+        coords = np.random.default_rng(84).normal(size=(12, 2))
+        slide = make_slide([(coords, ["A", "B", "C", "D"] * 3, "t")])
+        points = slide.points["transcripts"]
+        points["quality"] = points.feature_name.map(
+            {"A": 30, "B": 30, "C": 20, "D": 10}, meta=("quality", "int64")
+        )
+        det = DetectorSpherical().setup_data(slide, **options)
+        store = tmp_path / "saved"
+        det.write_per_cell_statistics(store, features="A", n_jobs=1)
+        grouped = det.aggregate_statistics(store, groupby=slide.tables["cells"].obs["type"])
+        settings = grouped.attrs["spherical"]
+        assert (settings["qv_key"], settings["min_qv"]) == (expected_key, expected_cutoff)
+        assert grouped.n_molecules.to_list() == [expected_count]
+
+    def test_empty_saved_q_and_failed_write(self, tmp_path):
+        slide = make_slide([(np.eye(2), ["A", "B"], "t")])
+        det = DetectorSpherical().setup_data(slide, min_cell_molecules=3)
+        labels = slide.tables["cells"].obs["type"]
+        for i, features in enumerate((None, [])):
+            if i:
+                det.setup_data(slide)
+            path = tmp_path / str(i)
+            det.write_per_cell_statistics(path, features=features)
+            result = det.aggregate_statistics(path, groupby=labels)
+            streamed = det.aggregate_statistics(
+                det.iter_statistics(features=features, for_aggregation=True), groupby=labels
+            )
+            pd.testing.assert_frame_equal(result, streamed)
+            assert result.attrs == streamed.attrs
+            assert result.empty and {"test", "Feature_1", "Feature_2", "statistic", "P_adj"} <= set(
+                result
+            )
+            assert len(pd.read_parquet(path / "cells.parquet")) == i
+        (tmp_path / "0" / "statistics.parquet").replace(tmp_path / "1" / "statistics.parquet")
+        with pytest.raises(ValueError, match="matching SONIC per-cell statistics tables"):
+            det.aggregate_statistics(tmp_path / "1", groupby=labels)
+        det.setup_data(slide, origin_columns=["missing", "cy"])
+        with pytest.raises(ValueError, match="missing columns"):
+            det.write_per_cell_statistics(tmp_path / "failed")
+        assert not (tmp_path / "failed").exists()
+
+
 class TestFixedCountCalibration:
     @pytest.mark.parametrize("d", [2, 3])
     def test_exhaustive_moments_and_exact_tails(self, d):

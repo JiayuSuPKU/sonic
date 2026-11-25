@@ -100,6 +100,32 @@ Group Q has null mean ``n_cells``. Group R has null mean equal to the sum of the
 cell-specific means. Read ``excess`` alongside ``null_variance`` and
 ``n_cells`` when groups differ in size.
 
+Regroup per-cell Q and R results
+--------------------------------
+
+Per-cell results can also be converted to population-level Q and R results post hoc
+for any grouping of those cells. To enable this, we will write two files in the local
+``kidney_stats`` directory.
+
+.. code-block:: python
+
+   detector.write_per_cell_statistics("kidney_stats", features=genes, pairs=pairs)
+
+* ``cells.parquet`` lists every retained cell, its molecule count, and the
+  cell-specific information used to calibrate the tests.
+* ``statistics.parquet`` holds the per-cell test results, including Q scores
+  for genes, R scores for gene pairs, and their p-values.
+
+Once the results are written, you can aggregate them by cell type or subtype.
+Pass the same directory to
+``aggregate_statistics`` with a different annotation column. Index the
+annotations by cell ID and give every retained cell a group label.
+
+.. code-block:: python
+
+   by_type = DetectorSpherical.aggregate_statistics("kidney_stats", groupby=annotations["cell_type"])
+   by_subtype = DetectorSpherical.aggregate_statistics("kidney_stats", groupby=annotations["subtype"])
+
 .. _spherical-kernel-guide:
 
 How the kernel measures a pattern

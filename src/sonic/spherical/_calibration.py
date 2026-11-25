@@ -517,17 +517,55 @@ class FixedCountSum:
         singleton_variance = kernel._singleton_variance if a + b == n and min(a, b) == 1 else None
         means, moments = cell_model(n, a, b, d, f, shape, singleton_variance)
         j = self.test
+        exact_pvalue = None
+        if (
+            self.return_pval
+            and self._n_variable_cells == 0
+            and _has_singleton_law(n, a, b, j)
+            and variance(moments, j) > 0
+        ):
+            finite = _finite_law(kernel, a, b, j)
+            excess = components.sum() - means[j]
+            exact_pvalue = finite.upper(abs(excess) if j else excess)
+        self._add_summary(
+            n,
+            a,
+            b,
+            components,
+            means[j],
+            moments,
+            effective_sites,
+            kernel.concentrated_sites,
+            cell_id,
+            exact_pvalue,
+        )
+
+    def _add_summary(
+        self,
+        n,
+        a,
+        b,
+        components,
+        mean,
+        moments,
+        effective_sites,
+        concentrated,
+        cell_id,
+        exact_pvalue,
+    ):
+        """Accumulate the same cell contribution during live scoring and post-run Q/R aggregation."""
+        j = self.test
         cell_variance = variance(moments, j)
+        singleton = _has_singleton_law(n, a, b, j)
         # Add observed scores and null means to the population sums.
         self._degree_score_sums += components
-        self._null_mean_sum += means[j]
+        self._null_mean_sum += mean
         self._counts += (n, a, b if j else 0)
         self._n_eligible_cells += 1
-        concentrated = kernel.concentrated_sites
         if self.population and concentrated:
             self._n_concentrated_cells += 1
         # Add per-cell variance to the population sums.
-        if cell_variance <= (0.0 if singleton_variance is not None else 1e-13):
+        if cell_variance <= (0.0 if singleton and a + b == n else 1e-13):
             return
         self._n_variable_cells += 1
         self._sum_squared_variances += cell_variance**2
@@ -543,12 +581,6 @@ class FixedCountSum:
         # Keep diagnostics for the first cell with the largest variance.
         if self._largest_cell is not None and cell_variance <= self._largest_cell.variance:
             return
-        singleton = _has_singleton_law(n, a, b, j)
-        exact_pvalue = None
-        if self.return_pval and singleton and self._n_variable_cells == 1:
-            finite = _finite_law(kernel, a, b, j)
-            excess = components.sum() - means[j]
-            exact_pvalue = finite.upper(abs(excess) if j else excess)
         self._largest_cell = _LargestVarianceCell(
             cell_id=cell_id,
             n_molecules=n,
@@ -557,7 +589,7 @@ class FixedCountSum:
             concentrated=concentrated,
             sparse=(min(a, b) if j else min(a, n - a)) <= 3,
             singleton=singleton,
-            exact_pvalue=exact_pvalue,
+            exact_pvalue=exact_pvalue if self._n_variable_cells == 1 else None,
         )
 
     def merge(self, other):

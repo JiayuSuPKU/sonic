@@ -11,6 +11,8 @@ import pandas as pd
 
 from sonic.utils import _parse_memory_budget, _require_integer
 
+_DEFAULT_MIN_QV = 20
+
 
 @dataclass
 class TranscriptCell:
@@ -228,7 +230,7 @@ def iter_spatial_cells(  # noqa: C901
     annotations=(),
     cell_ids=None,
     qv_key=None,
-    min_qv=20,
+    min_qv=_DEFAULT_MIN_QV,
     min_cell_molecules: int = 1,
     valid_origin_key=None,
     cell_ordered=False,

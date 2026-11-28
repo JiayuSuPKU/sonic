@@ -6,6 +6,7 @@ import itertools
 import logging
 import math
 import warnings
+from copy import deepcopy
 from fractions import Fraction
 from functools import cache, partial
 from typing import Literal, TypedDict
@@ -844,73 +845,86 @@ def _l2_pvalues_from_state(state: _PluginNullState) -> np.ndarray:
 # Binary label permutations
 
 
-def _make_label_permutations(
-    groups: np.ndarray,
-    n_perm: int,
-    rng: np.random.Generator,
-    *,
-    max_exact_permutations: int = 10000,
-) -> tuple[np.ndarray, bool]:
-    """Build a null-distribution set of group relabellings.
+class _LabelPermutations:
+    """Generate group label assignments for a two-group permutation test.
 
-    For small samples the total number of distinct two-group label
-    assignments (``C(n, n_a)``) can be tiny compared to the user's
-    requested ``n_perm``. In that regime an **exact** enumeration
-    of every possible relabelling is both cheaper and strictly more
-    accurate (zero Monte-Carlo noise, sharp p-values).
+    Each gene block can replay the same assignments without storing the full set.
+    For random shuffles, the iterator saves the initial state of the random generator.
 
     Parameters
     ----------
-    groups : np.ndarray
-        Observed group labels, length ``n_samples`` with exactly two
-        unique values.
-    n_perm : int
-        Number of random shuffles to produce when exact enumeration is
-        infeasible. Ignored on the exact path.
-    rng : np.random.Generator
-        RNG for the sampling fallback.
-    max_exact_permutations : int, default 10000
-        If ``C(n_samples, n_a)`` is at most this, every distinct relabelling
-        is enumerated (``is_exact=True``) and ``n_perm`` is overridden to
-        the enumeration count. Otherwise ``n_perm`` random shuffles of
-        ``groups`` are returned (``is_exact=False``).
+    groups : numpy.ndarray
+        One label per sample, in sample order. The array must contain two distinct labels.
+    count : int
+        Number of assignments in one pass. For an exact test, set this to the
+        number of distinct assignments that preserve both group sizes.
+    exact : bool
+        If True, generate each distinct assignment once. If False, shuffle the
+        labels ``count`` times. A random assignment can occur more than once.
+    rng : numpy.random.Generator
+        Random generator for the first pass through this object in shuffle mode.
 
-    Returns
-    -------
-    perm_labels : np.ndarray
-        ``(n_used, n_samples)`` array; each row is a valid relabelling
-        (same ``n_a`` / ``n_b`` marginals as ``groups``).
-    is_exact : bool
-        True if every row is a distinct relabelling and together they
-        span every possible partition; False if the rows are independent
-        random shuffles.
+    Notes
+    -----
+    ``draws(rng)`` yields one label array at a time. Each assignment keeps both
+    group sizes. In exact mode, it selects every possible set of positions for
+    the first label and fills the remaining positions with the second label.
     """
+
+    def __init__(self, groups, count, exact, rng):
+        self.groups, self.count, self.exact = groups, count, exact
+        self.rng = rng
+        self.initial_rng = None
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        # Only large panels replay draws. Advance the caller's RNG on the first pass.
+        if self.initial_rng is None:
+            self.initial_rng = deepcopy(self.rng)
+            return self.draws(self.rng)
+        return self.draws(deepcopy(self.initial_rng))
+
+    def draws(self, rng):
+        labels = self.groups.copy()
+        if self.exact:
+            a, b = np.unique(labels)
+            n_a = int((labels == a).sum())
+            for subset in itertools.combinations(range(len(labels)), n_a):
+                labels.fill(b)
+                labels[list(subset)] = a
+                yield labels
+        else:
+            for _ in range(self.count):
+                rng.shuffle(labels)
+                yield labels
+
+
+def _make_label_permutations(groups, n_perm, rng, *, max_exact_permutations=10000):
+    """Enumerate small exact nulls or sample labels. Cache at most 16 MiB of draws."""
     groups = np.asarray(groups)
-    n_samples = len(groups)
     uniq, counts = np.unique(groups, return_counts=True)
     if uniq.size != 2:
-        raise ValueError(f"groups must have exactly two unique values, got {uniq}.")
-    n_a = int(counts[0])
-    total = int(math.comb(n_samples, n_a))
-    if total <= max_exact_permutations:
-        perm_labels = np.empty((total, n_samples), dtype=groups.dtype)
-        a_val, b_val = uniq[0], uniq[1]
-        for i, subset in enumerate(itertools.combinations(range(n_samples), n_a)):
-            perm_labels[i] = b_val
-            perm_labels[i, list(subset)] = a_val
-        return perm_labels, True
-    perm_labels = np.empty((n_perm, n_samples), dtype=groups.dtype)
-    base = groups.copy()
-    for i in range(n_perm):
-        rng.shuffle(base)
-        perm_labels[i] = base
-    return perm_labels, False
+        raise ValueError("groups must have exactly two distinct values.")
+    n = len(groups)
+    # With two nonempty groups there are at least n distinct relabellings.
+    total = math.comb(n, int(counts[0])) if n <= max_exact_permutations else None
+    exact = total is not None and total <= max_exact_permutations
+    count = total if exact else n_perm
+    draws = _LabelPermutations(groups, count, exact, rng)
+    if groups.nbytes * count > 16 << 20:
+        return draws, exact
+    perm_labels = np.empty((count, n), dtype=groups.dtype)
+    for i, row in enumerate(draws.draws(rng)):
+        perm_labels[i] = row
+    return perm_labels, exact
 
 
 def _run_l2_permutations(
     profiles: np.ndarray,
     group_codes: np.ndarray,
-    perm_labels: np.ndarray,
+    perm_labels: np.ndarray | _LabelPermutations,
     *,
     freq_weights: np.ndarray,
     normalize_shape: bool = False,
@@ -919,8 +933,7 @@ def _run_l2_permutations(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return L2 distances, label-permutation tails, and observed A-minus-B bin contrasts.
 
-    ``perm_labels`` is a ``(n_perm_used, n_samples)`` matrix of group
-    relabellings (as produced by :func:`_make_label_permutations`).
+    ``perm_labels`` supplies one group relabelling per iteration.
     Profiles and weights are prepared once; ``log_transform=False`` keeps
     signed profiles on their original scale. Only per-feature exceedance
     counts are retained; no permutations-by-features null matrix is allocated.
@@ -964,6 +977,7 @@ def _run_two_group_permutations(
     *,
     freq_weights,
     normalize_shape,
+    log_transform,
     min_samples_per_group,
     n_perm,
     max_exact_permutations,
@@ -999,6 +1013,7 @@ def _run_two_group_permutations(
                 freq_weights=freq_weights,
                 is_exact=exact,
                 normalize_shape=normalize_shape,
+                log_transform=log_transform,
             )
         del labels
 
@@ -1017,6 +1032,7 @@ def _run_two_group_permutations(
             freq_weights=freq_weights,
             is_exact=exact,
             normalize_shape=normalize_shape,
+            log_transform=log_transform,
         )
         observed[gene], pvals[gene], estimates[gene] = statistic[0], tail[0], effect[0]
         del labels
@@ -1536,6 +1552,15 @@ def _rotation_tails(scatter, basis, n_rotations, seed):
     return (counts + 1) / (n_rotations + 1)
 
 
+def _warn_large_rotation(n_samples):
+    if n_samples > 2000:
+        warnings.warn(
+            f"The rotation test can be slow for large sample sizes (n={n_samples}).",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def _run_l2_conditional(  # noqa: C901
     profiles,
     design,
@@ -1795,6 +1820,8 @@ def _run_l2_test(  # noqa: C901 — binary/GLM and masked/unmasked null dispatch
     covariance=None,
     freq_weights=None,
     normalize_shape=False,
+    log_transform=True,
+    allow_empty=False,
     min_samples_per_group=2,
     min_resid_df=1,
     n_perm=1000,
@@ -1816,6 +1843,11 @@ def _run_l2_test(  # noqa: C901 — binary/GLM and masked/unmasked null dispatch
         Optional sample-by-feature observation mask.
     null, covariance, freq_weights, normalize_shape
         Null calibration and profile options from the public comparison.
+    log_transform : bool
+        Set to False for already transformed signed contrasts.
+    allow_empty : bool
+        Retain diagnostic counts and ranks in masked L2 fits, including when
+        every feature has insufficient support.
     min_samples_per_group, min_resid_df
         Binary and GLM eligibility thresholds, respectively, for masked fits.
     n_perm, max_exact_permutations, random_state
@@ -1850,6 +1882,7 @@ def _run_l2_test(  # noqa: C901 — binary/GLM and masked/unmasked null dispatch
             "freq_weights": freq_weights,
             "normalize_shape": normalize_shape,
             "covariance": covariance,
+            "log_transform": log_transform,
             "store_covariance": False,
         }
         if binary:
@@ -1861,6 +1894,7 @@ def _run_l2_test(  # noqa: C901 — binary/GLM and masked/unmasked null dispatch
                     groups,
                     presence,
                     min_samples_per_group=min_samples_per_group,
+                    allow_empty=allow_empty,
                     **options,
                 )
         elif presence is None:
@@ -1872,6 +1906,7 @@ def _run_l2_test(  # noqa: C901 — binary/GLM and masked/unmasked null dispatch
                 contrast,
                 presence,
                 min_resid_df=min_resid_df,
+                allow_empty=allow_empty,
                 **options,
             )
         observed = state["observed"]
@@ -1880,6 +1915,8 @@ def _run_l2_test(  # noqa: C901 — binary/GLM and masked/unmasked null dispatch
         metadata = {"covariance": state["covariance"], "null": "plugin"}
 
     elif null == "rotation":
+        _warn_large_rotation(profiles.shape[0])
+        fit_presence = presence
         if binary:
             design = np.column_stack([np.ones(len(groups)), groups])
             contrast = np.array([0.0, 1.0])
@@ -1887,16 +1924,18 @@ def _run_l2_test(  # noqa: C901 — binary/GLM and masked/unmasked null dispatch
                 eligible = (extra["n_obs_A"] >= min_samples_per_group) & (
                     extra["n_obs_B"] >= min_samples_per_group
                 )
-                presence = presence & eligible[None, :]
+                fit_presence = presence & eligible[None, :]
         state = _run_l2_conditional(
             profiles,
             design,
             contrast,
-            presence,
+            fit_presence,
             freq_weights=freq_weights,
             normalize_shape=normalize_shape,
             min_resid_df=min_resid_df if not binary and presence is not None else 1,
             integration_tol=integration_tol,
+            log_transform=log_transform,
+            allow_empty=allow_empty,
         )
         observed, pvals, metadata = state["observed"], state["pvals"], state["metadata"]
         estimates = state["estimate_per_bin"]
@@ -1910,6 +1949,7 @@ def _run_l2_test(  # noqa: C901 — binary/GLM and masked/unmasked null dispatch
             presence,
             freq_weights=freq_weights,
             normalize_shape=normalize_shape,
+            log_transform=log_transform,
             min_samples_per_group=min_samples_per_group,
             n_perm=n_perm,
             max_exact_permutations=max_exact_permutations,
@@ -1919,6 +1959,10 @@ def _run_l2_test(  # noqa: C901 — binary/GLM and masked/unmasked null dispatch
 
     if binary and null != "permutation":
         estimates *= -1
+    if allow_empty and presence is not None and null != "permutation":
+        extra["effective_rank"] = state["effective_rank"]
+        extra["df_resid"] = state["df_resid"]
+        extra["n_obs"] = presence.sum(axis=0)
     extra["Estimate_per_bin"] = list(estimates)
     if not binary and presence is not None:
         extra.update(n_obs=state["n_obs"], df_resid=state["df_resid"])

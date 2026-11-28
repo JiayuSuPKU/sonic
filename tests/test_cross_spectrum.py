@@ -325,6 +325,10 @@ class TestPolarBinning:
         comparator.freq_edges = np.array([0, 0.2, 0.45, 0.6, 0.8])
         result = _cross_at_angle(comparator, [("a", "b")], angle_deg=23)
         assert result.cross_spectra.shape == (1, 1, 8)
+        assert len(comparator.bin_index_) == result.cross_spectra.shape[-1]
+        np.testing.assert_allclose(
+            comparator.bin_index_.angle_center_deg, np.tile(np.degrees(result.angle_centers_rad), 2)
+        )
         assert result.coherency_valid.all()
         np.testing.assert_array_equal(result.frequency_bin_intervals, [[0, 0.2], [0.2, 0.45]])
         comparator.freq_edges = np.array([0.6, 0.8])

@@ -23,6 +23,7 @@ from sonic.comparators._inference import (
     _resolve_freq_weights,
     _run_l2_conditional,
     _run_l2_permutations,
+    _warn_large_rotation,
     _weighted_covariance_eigensystem,
 )
 from sonic.comparators._regression import (
@@ -915,6 +916,7 @@ def _run_cross_rotations(
     The caller assigns final statuses for self-pairs and entirely absent pairs.
     """
     n_samples, n_pairs = pair_presence.shape
+    _warn_large_rotation(n_samples)
     metadata = _integration_metadata(integration_tol)
     estimates = np.full(support.shape, np.nan)
     use_glm = prepared_design is not None

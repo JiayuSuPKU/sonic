@@ -20,6 +20,7 @@ from tqdm.auto import tqdm
 from sonic.comparators.binning import (
     _adapt_radial_edges,
     _bin_radial_spectrum,
+    _frequency_bin_index,
     _polar_reducer_workspace_bytes,
     _radial_bin_cell_counts,
     _stream_polar_features,
@@ -68,6 +69,8 @@ from sonic.comparators.normalization import (
 )
 
 if TYPE_CHECKING:
+    import pandas as pd
+
     from sonic.comparators._inference import _PluginNullState
     from sonic.comparators.cross_spectrum import CrossSpectra
     from sonic.explanation import SpatialExplanation
@@ -149,6 +152,11 @@ class _ComparatorBase:
         Requested radial frequency edges before bin selection.
     frequency_bin_intervals_ : np.ndarray or None
         Lower and upper frequency bounds for each retained radial interval.
+    bin_index_ : pandas.DataFrame or None
+        Row ``j`` describes bin ``j`` on the last axis of the fitted spectra.
+        All rows give ``frequency_low`` and ``frequency_high`` in cycles per
+        spatial unit. Directional rows also give ``angle_center_deg`` and
+        ``angle_width_deg`` in the aligned frame. Angles wrap at 180 degrees.
     frequency_bin_counts_ : np.ndarray or None
         Number of Fourier cells per sample and requested radial bin.
     cross_spectra_ : CrossSpectra or None
@@ -183,6 +191,7 @@ class _ComparatorBase:
     frequency_bin_counts_: np.ndarray | None = None
     freq_edges_requested_: np.ndarray | None = None
     frequency_bin_intervals_: np.ndarray | None = None
+    bin_index_: pd.DataFrame | None = None
     _supported_frequency_bin_mask: np.ndarray | None = None
 
     # Angular resolution of the ``feature_mode='2d'`` polar feature grid:
@@ -586,6 +595,7 @@ class _ComparatorBase:
         requested_grid_counts: np.ndarray | None,
     ) -> np.ndarray | None:
         """Record bin diagnostics and return the feature-grid support mask."""
+        self.bin_index_ = None
         if feature_grid_counts is None:
             self.frequency_bin_counts_ = None  # 1D
             self.frequency_bin_intervals_ = None  # 2D, (start, end) per retained bin
@@ -611,6 +621,14 @@ class _ComparatorBase:
                 [np.asarray(self.freq_edges[:-1]), np.asarray(self.freq_edges[1:])]
             )
             self.frequency_bin_intervals_ = intervals[supported_bins]
+            angular_columns = {}
+            if self.feature_mode == "2d":
+                width = 180.0 / self._n_theta_bins
+                angular_columns = {
+                    "angle_center_deg": np.arange(self._n_theta_bins) * width,
+                    "angle_width_deg": width,
+                }
+            self.bin_index_ = _frequency_bin_index(self.frequency_bin_intervals_, **angular_columns)
         else:
             self.frequency_bin_intervals_ = None
 

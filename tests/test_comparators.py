@@ -376,6 +376,8 @@ class TestComparatorGridFeatures:
         assert cmp.frequency_bin_intervals_.shape == (cmp.spectra_.shape[-1], 2)
         assert cmp.spectra_.shape == (2, 3, cmp.frequency_bin_intervals_.shape[0])
         assert cmp.spectra_.shape[-1] <= 5
+        assert cmp.bin_index_.columns.tolist() == ["frequency_low", "frequency_high"]
+        np.testing.assert_array_equal(cmp.bin_index_.to_numpy(), cmp.frequency_bin_intervals_)
         expected_f_max = min(1.0 / (2.0 * max(dy, dx)) for dy, dx in spacings)
         assert cmp.freq_edges[-1] == pytest.approx(expected_f_max * (1.0 + 1e-9))
 
@@ -521,6 +523,7 @@ class TestComparatorGridFeatures:
 
         assert isinstance(sub, ComparatorGrid)
         assert sub is not cmp
+        pd.testing.assert_frame_equal(sub.bin_index_, cmp.bin_index_)
         assert [id(sample) for sample in sub.samples] == [
             id(cmp.samples[2]),
             id(cmp.samples[0]),
@@ -616,6 +619,7 @@ class TestComparatorIrregularFeatures:
         assert np.any(fixed.frequency_bin_counts_ == 0)
         assert fixed.frequency_bin_intervals_.shape == (n_kept, 2)
         assert fixed.frequency_bin_intervals_[0, 0] > fixed.freq_edges_requested_[0]
+        np.testing.assert_array_equal(fixed.bin_index_.to_numpy(), fixed.frequency_bin_intervals_)
         assert np.isfinite(fixed.spectra_).all()
 
         adaptive = ComparatorIrregular(
@@ -630,6 +634,10 @@ class TestComparatorIrregularFeatures:
 
         assert adaptive.spectra_.shape[-1] < 8
         assert adaptive.spectra_.shape[-1] == adaptive.freq_edges.size - 1
+        np.testing.assert_array_equal(
+            adaptive.bin_index_.to_numpy(),
+            np.column_stack((adaptive.freq_edges[:-1], adaptive.freq_edges[1:])),
+        )
         assert adaptive.freq_edges_requested_.shape == (9,)
         assert adaptive.frequency_bin_counts_.shape == (
             2,
@@ -668,6 +676,19 @@ class TestComparatorIrregularFeatures:
         assert np.any(cmp.frequency_bin_counts_ == 0)
         assert n_kept < 8
         assert cmp.spectra_.shape == (2, 2, n_kept * n_theta)
+        bins = cmp.bin_index_
+        assert bins.columns.tolist() == [
+            "frequency_low",
+            "frequency_high",
+            "angle_center_deg",
+            "angle_width_deg",
+        ]
+        np.testing.assert_array_equal(
+            bins[["frequency_low", "frequency_high"]],
+            np.repeat(cmp.frequency_bin_intervals_, n_theta, axis=0),
+        )
+        np.testing.assert_allclose(bins.angle_center_deg, np.tile([0, 36, 72, 108, 144], n_kept))
+        np.testing.assert_allclose(bins.angle_width_deg, 36)
         assert np.isfinite(cmp.spectra_).all()
 
     def test_2d_auto_chunk_with_per_sample_grid_spacing(self):

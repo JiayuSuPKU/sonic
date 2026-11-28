@@ -1,12 +1,13 @@
-"""Store per-cell spherical Q/R results and allow post-run regrouping."""
+"""Read and write spherical detector statistics and additive profile summaries."""
 
 import json
+import os
 from collections import Counter
-from contextlib import closing
+from contextlib import ExitStack, closing
 from itertools import chain
 from os import PathLike
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -59,11 +60,16 @@ def _cell_record(frame):
     return record
 
 
-def _frame_batches(frames):
+def _frame_bytes(frame):
+    return int(frame.memory_usage(index=True, deep=True).sum()) + 1024 + 128 * len(frame.columns)
+
+
+def _frame_batches(frames, batch_bytes=None):
     """Collect complete cells up to a bounded number of rows or roster entries."""
     cells, scores = [], []
     run_id = None
-    total = 0
+    total = used = 0
+    limit = float("inf") if batch_bytes is None else batch_bytes
 
     def batch():
         roster = pd.DataFrame.from_records(
@@ -79,23 +85,30 @@ def _frame_batches(frames):
             settings = frame.attrs["spherical"]
         elif frame.attrs["run_id"] != run_id or frame.attrs["spherical"] != settings:
             raise ValueError("Per-cell frames come from different detector runs")
+        size = _frame_bytes(frame) if batch_bytes is not None else 0
+        if size > limit:
+            raise MemoryError(
+                "One cell result exceeds the writer allowance. "
+                "Increase memory_budget_bytes or select fewer tests."
+            )
+        full = used + size > limit
+        if cells and (full or total >= _BATCH_ROWS or len(cells) >= 1024):
+            yield batch()
+            cells.clear()
+            scores.clear()
+            total = used = 0
+        used += size
         if record is not None:
             cells.append(record)
         if not frame.empty:
             scores.append(frame)
             total += len(frame)
-        if total >= _BATCH_ROWS or len(cells) >= 1024:
-            yield batch()
-            cells.clear()
-            scores.clear()
-            total = 0
     if run_id is None:
         raise ValueError("Expected frames from iter_statistics(for_aggregation=True)")
-    if cells or record is None:
-        yield batch()
+    yield batch()
 
 
-def write_statistics(path, frames):
+def write_statistics(path, frames, *, batch_bytes=None):
     """Write the retained cell roster and its per-cell Q and R results to Parquet.
 
     Parameters
@@ -106,6 +119,9 @@ def write_statistics(path, frames):
     frames : iterable of pandas.DataFrame
         Frames from one ``DetectorSpherical.iter_statistics(for_aggregation=True)``
         run, in cell order. Keep each frame's metadata and empty-cell entries.
+    batch_bytes : int, optional
+        Estimated space for one batch of input frames. The detector reserves
+        additional space for concatenation and Arrow conversion.
 
     Returns
     -------
@@ -123,7 +139,7 @@ def write_statistics(path, frames):
     if path.exists():
         raise FileExistsError(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    batches = _frame_batches(frames)
+    batches = _frame_batches(frames, batch_bytes)
     first = next(batches)
     run_id, settings, roster = first[:3]
     id_type = pa.array(roster.cell_id).type if len(roster) else pa.string()
@@ -317,3 +333,68 @@ def aggregate_cells(source, labels):
             if offset != cells.n_rows.sum():
                 raise ValueError("Cell roster and statistic row counts disagree")
     return settings, sizes, groups
+
+
+def write_profile_summaries(path, sums):
+    """Write the cell counts and scaled power sums to a Parquet file.
+
+    Each row identifies a unit, its optional group, and a gene. It contains
+    the contributor count and both power sums. File metadata records the
+    spectral grid, the origin convention, and the power scaling rule.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Output file in an existing directory. A successful write replaces
+        any existing file at this path.
+    sums : ProfileSums
+        Profile sums populated by ``collect``. The writer saves the sums
+        before averaging.
+
+    Returns
+    -------
+    None
+    """
+    path = Path(path)
+    gene_type = pa.array(sums.names).type
+    labels = pa.Table.from_pandas(sums.index, preserve_index=False)
+    layout = {
+        "band_edges": sums.transform.band_edges.tolist(),
+        "max_order": sums.transform.max_order,
+        "dimension": sums.transform.dimension,
+        "quadrature_order": sums.transform.quadrature_order,
+        "min_label_count": sums.transform.min_label_count,
+        "origin_kind": sums.origin_kind,
+        "keys": sums.keys,
+        "scaling": "power / (p * (1-p))**2",
+    }
+    schema = pa.schema(
+        [
+            ("unit_labels", pa.struct(list(labels.schema))),
+            ("gene", gene_type),
+            ("contributors", pa.int64()),
+            ("power_sum", pa.list_(pa.float64(), sums.bins)),
+            ("null_power_sum", pa.list_(pa.float64(), sums.bins)),
+        ],
+        metadata={b"sonic.spherical": json.dumps(layout).encode()},
+    )
+    with ExitStack() as stack:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            temp = Path(tmp.name)
+        stack.callback(temp.unlink, missing_ok=True)
+        with pq.ParquetWriter(temp, schema) as writer:
+            for frame in sums.summaries(4096):
+                lookup = labels.take(pa.array(frame.pop("profile"))).combine_chunks()
+                units = pa.StructArray.from_arrays(
+                    [c.chunk(0) for c in lookup.columns], names=sums.keys
+                )
+                writer.write_table(
+                    pa.Table.from_arrays(
+                        [
+                            units,
+                            *[pa.array(frame[k], type=schema.field(k).type) for k in frame],
+                        ],
+                        schema=schema,
+                    )
+                )
+        os.replace(temp, path)

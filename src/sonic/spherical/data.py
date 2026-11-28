@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from sonic.spherical._parallel import _REPLAN, CellWorkspace
 from sonic.utils import _parse_memory_budget, _require_integer
 
 _DEFAULT_MIN_QV = 20
@@ -52,6 +54,11 @@ class TranscriptCell:
     _rows: np.ndarray
     _names: list
     _block_rows: int
+    _name_count: int = field(init=False, repr=False)
+
+    def __post_init__(self):
+        # Later cells can extend the shared name table while this cell waits to be sent.
+        self._name_count = len(self._names)
 
     def __len__(self):
         return len(self._rows)
@@ -171,11 +178,13 @@ def _iter_cell_fragments(  # noqa: C901
             yield int(cell_indices[start]), data[start:stop].tobytes()
 
 
-def _group_cell_rows(fragments, keys, cell_ordered, budget):
+def _group_cell_rows(fragments, keys, cell_ordered, budget, feature_names=()):
     """Keep one ordered cell, or all unordered rows, within the reader allowance."""
-    buffers = {}
+    buffers = defaultdict(bytearray)
     buffered_bytes = 0
     previous = None
+    workspace = budget if isinstance(budget, CellWorkspace) else None
+
     for index, payload in fragments:
         if cell_ordered and previous is not None and index != previous:
             if index < previous:
@@ -183,25 +192,97 @@ def _group_cell_rows(fragments, keys, cell_ordered, budget):
             yield previous, buffers.pop(previous)
             buffered_bytes = 0
         previous = index
-        buffered_bytes += len(payload)
-        if buffered_bytes > budget:
+        new_size = buffered_bytes + len(payload)
+        needed = new_size
+        limit = budget
+        if workspace is not None:
+            needed = workspace.packed_bytes(
+                new_size, len(buffers) + (index not in buffers), len(feature_names)
+            )
+            if workspace.packed_limit < needed <= workspace.capacity:
+                workspace.packed = workspace.packed_bytes(
+                    buffered_bytes, len(buffers), len(feature_names)
+                )
+                yield _REPLAN, None
+            limit = workspace.packed_limit
+            workspace.packed = needed
+        if needed > limit:
             hint = "" if cell_ordered else " Use cell_ordered=True for cell-table-ordered input."
             raise MemoryError(
                 f"Cell {keys[index]!r}: buffering transcript rows requires at least "
-                f"{buffered_bytes} bytes; reader memory_budget_bytes is {budget} bytes.{hint}"
+                f"{needed} bytes; reader allowance is {limit} bytes.{hint}"
             )
-        if index not in buffers:
-            buffers[index] = bytearray()
         buffers[index].extend(payload)
+        buffered_bytes = new_size
     for index in sorted(buffers):
-        yield index, buffers.pop(index)
+        if workspace is not None:
+            workspace.packed = workspace.packed_bytes(
+                buffered_bytes, len(buffers), len(feature_names)
+            )
+        rows = buffers.pop(index)
+        buffered_bytes -= len(rows)
+        yield index, rows
+        del rows
+    if workspace is not None:
+        workspace.packed = workspace.packed_bytes(0, 0, len(feature_names))
+
+
+def _origin_names(kind, dimension):
+    if kind not in ("nuclear", "cell"):
+        raise ValueError("origin_kind must be 'nuclear' or 'cell'")
+    prefix = "nucleus" if kind == "nuclear" else "cell"
+    return [f"{prefix}_centroid_{axis}" for axis in "xyz"[:dimension]]
+
+
+def _spatial_schema(source, points_key, table_key):
+    """Read transcript axes and cell column names without loading their values."""
+    if isinstance(source, (Path, str)):
+        import pyarrow.dataset as ds
+        import zarr
+
+        root = Path(source)
+        points = ds.dataset(root / "points" / points_key / "points.parquet", format="parquet")
+        obs = zarr.open_group(root / "tables" / table_key / "obs", mode="r")
+        return points.schema.names, obs.attrs["column-order"]
+
+    from spatialdata.models import get_axes_names
+
+    return get_axes_names(source.points[points_key]), source.tables[table_key].obs.columns
+
+
+def _resolve_spatial_dimension(sources, dimension, reader):
+    """Return the common dimension and ordered origin columns for these sources."""
+    auto = dimension == "auto"
+    required = 2 if auto else _require_integer(dimension, "dimension", 2)
+    if required > 3:
+        raise ValueError("dimension must be 2, 3, or 'auto'")
+    names = reader.get("origin_columns")
+    if names is None:
+        names = _origin_names(reader.get("origin_kind", "nuclear"), 3 if auto else required)
+    if isinstance(names, str) or len(names) not in (2, 3) or len(names) < required:
+        raise ValueError("Supply XY or XYZ origin columns for the requested dimension")
+
+    resolved = len(names) if auto else required
+    for source in sources:
+        axes, columns = _spatial_schema(
+            source, reader.get("points_key", "transcripts"), reader.get("table_key", "cells")
+        )
+        if set("xyz"[:required]) - set(axes):
+            raise ValueError(f"Missing spatial axes for a {required}D analysis")
+        missing = set(names[:required]) - set(columns)
+        if missing:
+            raise ValueError(f"Cell table missing columns {sorted(missing)}")
+        if resolved == 3 and ("z" not in axes or names[2] not in columns):
+            resolved = 2
+    return resolved, names[:resolved]
 
 
 def _read_cell_table(source, table_key, columns):
     """Read the selected cell annotations and their coordinate metadata."""
     if not isinstance(source, (Path, str)):
         table = source.tables[table_key]
-        return table.obs, table.uns.get("sonic_coordinates", {})
+        obs = table.obs.loc[:, table.obs.columns.isin(columns)]
+        return obs, table.uns.get("sonic_coordinates", {})
     import zarr
     from anndata.io import read_elem
 
@@ -237,31 +318,73 @@ def iter_spatial_cells(  # noqa: C901
     memory_budget_bytes: int | str = 256 << 20,
     scratch_dir=None,
 ) -> Iterator[TranscriptCell]:
-    """Yield one segmented cell at a time from SpatialData or a local Zarr store.
+    """Yield complete cells and their transcript coordinates in cell-table order.
 
-    The reader uses the instance and feature columns named in the SpatialData
-    points metadata. If a key is absent, it uses ``cell_index`` or ``feature_name``,
-    respectively. Set ``cell_key`` or ``feature_key`` to override either choice.
-    Cell IDs must match the same column in the cell table, or its index if the column is absent.
+    Parameters
+    ----------
+    source : spatialdata.SpatialData, str, or pathlib.Path
+        SpatialData object or path to a local SpatialData Zarr store.
+    points_key : str, default 'transcripts'
+        Name of the transcript points element.
+    table_key : str, default 'cells'
+        Name of the table with cell IDs and origins.
+    cell_key : str, optional
+        Cell ID column in the points. The default comes from the points metadata,
+        with ``cell_index`` as the fallback. IDs must match this column in the
+        cell table or, if it is absent, the table index.
+    feature_key : str, optional
+        Gene label column in the points. The default comes from the points
+        metadata, with ``feature_name`` as the fallback.
+    dimension : {2, 3}, default 2
+        Number of spatial coordinates per transcript.
+    origin_columns : sequence of str, optional
+        Cell-table columns for the origin, in X, Y, and optionally Z order.
+        The default uses the centroid columns for ``origin_kind``.
+    origin_kind : {'nuclear', 'cell'}, default 'nuclear'
+        Kind of centroid to use as the origin.
+    coordinate_system : str, default 'global'
+        Coordinate system for transcript positions. Supply origins in
+        micrometres in this system.
+    annotations : iterable of str, default ()
+        Cell-table columns to include with each cell.
+    cell_ids : iterable, optional
+        IDs of cells to select. The default selects all cells.
+    qv_key : str, optional
+        Transcript quality column. Supply this column to apply the quality filter.
+    min_qv : float, default 20
+        Minimum transcript quality when ``qv_key`` is set.
+    min_cell_molecules : int, default 1
+        Minimum transcript count per complete cell after filtering.
+    valid_origin_key : str, optional
+        Cell-table flag for a valid origin. The reader skips false and missing values.
+    cell_ordered : bool, default False
+        Set to True if transcript rows follow cell-table order across all input
+        batches. The reader can then assemble one cell at a time.
+    memory_budget_bytes : int or str, default '256 MiB'
+        Limit for packed rows when calling this reader directly. Supply at least
+        1 MiB. The value also controls the size of each decoding batch.
+    scratch_dir : str or pathlib.Path, optional
+        Legacy argument. The reader keeps buffered rows in memory.
 
-    Supply cell origins in micrometres in the selected coordinate system.
-    The reader converts transcript coordinates to that system. All transcripts
-    that pass the quality filter provide the background for each cell.
-    Set ``min_cell_molecules`` to a positive integer to yield cells with at least that many
-    transcripts after quality filtering and assembly across input batches.
-    The default of one yields every nonempty selected cell.
-    Set ``valid_origin_key`` to skip cells whose origin flag is false or missing.
+    Yields
+    ------
+    TranscriptCell
+        Cell ID, origin, annotations, and all retained transcript positions
+        and gene labels. These transcripts form the background for the cell.
 
-    Set ``cell_ordered=True`` if the transcripts follow the row order of the cell table
-    across all input batches to buffer one cell at a time. Otherwise, the reader
-    groups all selected rows in memory. Exceeding the packed-row budget raises
-    MemoryError. The legacy scratch_dir argument is accepted and has no effect.
+    Raises
+    ------
+    MemoryError
+        If the buffered transcript rows exceed the reader allowance.
+    ValueError
+        If the IDs, coordinates, or reader settings are invalid.
 
-    ``memory_budget_bytes`` accepts a byte count or a size string such as ``"32 MiB"``
-    (default 256 MiB, minimum 1 MiB). It also controls the input block size. A Zarr store
-    supplies rows in batches. An in-memory SpatialData object must also fit one Dask partition.
-    Allow extra memory for input data, cell and feature metadata, decoder buffers,
-    and results you keep.
+    Notes
+    -----
+    Unordered input requires space for all selected rows before the first cell.
+    A Zarr store supplies rows in batches. An in-memory SpatialData object also
+    needs space for one full Dask partition. Allow additional memory for metadata,
+    decoding, and cells you keep.
     """
     from spatialdata import read_zarr
     from spatialdata.models import PointsModel, get_axes_names
@@ -269,11 +392,14 @@ def iter_spatial_cells(  # noqa: C901
 
     if dimension not in (2, 3) or origin_kind not in ("cell", "nuclear"):
         raise ValueError("Use dimension 2 or 3 and a nuclear or cell origin")
-    memory_budget_bytes = _parse_memory_budget(memory_budget_bytes, minimum_bytes=1 << 20)
+    if isinstance(memory_budget_bytes, CellWorkspace):
+        decode_bytes = memory_budget_bytes.decoder
+    else:
+        memory_budget_bytes = _parse_memory_budget(memory_budget_bytes, minimum_bytes=1 << 20)
+        decode_bytes = memory_budget_bytes
     min_cell_molecules = _require_integer(min_cell_molecules, "min_cell_molecules")
     if origin_columns is None:
-        prefix = "nucleus" if origin_kind == "nuclear" else "cell"
-        origin_columns = [f"{prefix}_centroid_{axis}" for axis in "xyz"[:dimension]]
+        origin_columns = _origin_names(origin_kind, dimension)
     if len(origin_columns) != dimension:
         raise ValueError("One explicit origin coordinate per dimension is required")
 
@@ -304,6 +430,11 @@ def iter_spatial_cells(  # noqa: C901
     valid_origins = (
         obs[valid_origin_key].fillna(False).to_numpy(dtype=bool) if valid_origin_key else None
     )
+    if isinstance(memory_budget_bytes, CellWorkspace):
+        memory_budget_bytes.metadata = int(obs.memory_usage(index=True, deep=True).sum())
+        memory_budget_bytes.metadata += keys.nbytes + origins.nbytes
+        if memory_budget_bytes.metadata > memory_budget_bytes.packed_limit:
+            raise MemoryError("Cell metadata exceeds the reader share of memory_budget_bytes.")
     groups = {name: obs[name].array for name in annotations}
     requested = None if cell_ids is None else set(cell_ids)
     if requested is not None and not pd.Index(list(requested)).isin(keys).all():
@@ -317,7 +448,7 @@ def iter_spatial_cells(  # noqa: C901
     # Store each transcript as two or three coordinates and an integer feature code.
     dtype = np.dtype([("xyz", "f8", dimension), ("gene", "i4")])
     # Allow 512 bytes per input row to account for temporary arrays during conversion.
-    block_rows = max(1, memory_budget_bytes // 512)
+    block_rows = max(1, decode_bytes // 512)
     columns = [*axes, cell_key, feature_key] + ([qv_key] if qv_key else [])
     # Bound decoder and coordinate-conversion batches independently of the packed-cell buffer.
     frames = _iter_transcript_frames(
@@ -348,9 +479,15 @@ def iter_spatial_cells(  # noqa: C901
     )
     if valid_origins is not None:
         fragments = ((index, rows) for index, rows in fragments if valid_origins[index])
-    for cell_index, rows in _group_cell_rows(fragments, keys, cell_ordered, memory_budget_bytes):
+    for cell_index, rows in _group_cell_rows(
+        fragments, keys, cell_ordered, memory_budget_bytes, feature_names
+    ):
+        if cell_index is _REPLAN:
+            yield _REPLAN
+            continue
         transcripts = np.frombuffer(rows, dtype=dtype)
         if len(transcripts) < min_cell_molecules:
+            del transcripts, rows
             continue
         origin = origins[cell_index]
         if not np.isfinite(origin).all():
@@ -364,3 +501,4 @@ def iter_spatial_cells(  # noqa: C901
             feature_names,
             block_rows,
         )
+        del transcripts, rows

@@ -13,7 +13,16 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from scipy.sparse import csr_matrix
+
+
+def _frequency_bin_index(intervals: np.ndarray, **angular_columns) -> pd.DataFrame:
+    """Label spectrum columns in radial band order, then in angular bin order."""
+    bands = pd.DataFrame(intervals, columns=["frequency_low", "frequency_high"], copy=True)
+    if angular_columns:
+        return bands.merge(pd.DataFrame(angular_columns), how="cross")
+    return bands
 
 
 def _radial_frequency_grid(

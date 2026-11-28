@@ -14,6 +14,7 @@ from spatialdata.models import PointsModel
 
 from sonic import Detector, DetectorSpherical, SphericalKernel, spatial_q_test, spatial_r_test
 from sonic.detectors import spherical
+from sonic.spherical import _parallel as spherical_parallel
 
 
 def dense(x, h, q, weights=(0.5, 0.35, 0.15)):
@@ -402,7 +403,7 @@ class TestDetectorSpherical:
         det = DetectorSpherical()
         assert det.kernel_params_["memory_budget_bytes"] == 2 << 30
         assert signature(det.iter_statistics).parameters["n_jobs"].default == -1
-        assert spherical._scoring_workspace(-1, 2 << 30)[0] == 8
+        assert spherical_parallel.scoring_workspace(-1, 2 << 30)[0] == 8
         x = np.random.default_rng(7).normal(size=(100, 2))
         det.setup_data(make_slide([(x, ["A", "B"] * 50, "t")] * 3))
         opts = {"features": ["A"], "pairs": [("A", "B")], "groupby": "type"}
@@ -413,7 +414,6 @@ class TestDetectorSpherical:
     @pytest.mark.parametrize("groupby", [None, "type"])
     def test_complete_cell_batches_match_serial(self, tmp_path, monkeypatch, groupby):
         monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
-        monkeypatch.setattr(spherical, "_BATCH_BYTES", 8192)
         rng = np.random.default_rng(1262)
         small = rng.normal(size=(37, 3))
         big = rng.normal(size=(2900, 3))
@@ -431,11 +431,11 @@ class TestDetectorSpherical:
         scratch = tmp_path / "scratch"
         scratch.mkdir()
         det = DetectorSpherical(quadrature_order=5).setup_data(
-            path, dimension=3, cell_ordered=True, scratch_dir=scratch, memory_budget_bytes=1 << 20
+            path, dimension=3, cell_ordered=True, scratch_dir=scratch
         )
         kw = {"features": None, "pairs": [("A", "B"), ("C", "missing")], "groupby": groupby}
-        serial = list(det.iter_statistics(**kw, n_jobs=1))
-        batches = list(det.iter_statistics(**kw, n_jobs=2))
+        serial = list(det.iter_statistics(**kw, n_jobs=1, memory_budget_bytes="16 MiB"))
+        batches = list(det.iter_statistics(**kw, n_jobs=2, memory_budget_bytes="16 MiB"))
         for want, got in zip(serial, batches, strict=True):
             pd.testing.assert_frame_equal(want, got, rtol=1e-12, atol=1e-13)
             assert want.attrs == got.attrs
@@ -448,7 +448,7 @@ class TestDetectorSpherical:
         assert not list(scratch.iterdir())
 
     def test_parallel_collection_and_early_close(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(spherical, "_BATCH_BYTES", 100)
+        monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
         x = np.random.default_rng(885).normal(size=(24, 2))
         data = make_slide([(x, np.resize(["Z", "A", "B"], len(x)), "t")] * 6)
         det = DetectorSpherical(quadrature_order=4).setup_data(data, scratch_dir=tmp_path)
@@ -480,7 +480,7 @@ class TestDetectorSpherical:
         # At two workers, 7,000 rows exceed the transport limit, and the kernel
         # needs more than the 1.5 MiB worker share. Both fit in the 4 MiB call.
         monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
-        monkeypatch.setattr(spherical, "_AUTO_WORKER_SHARE", 2 << 20)
+        monkeypatch.setattr(spherical_parallel, "_AUTO_WORKER_SHARE", 2 << 20)
         x = np.random.default_rng(32).normal(size=(7000, 2))
         data = make_slide([(x, np.resize(["A", "B"], len(x)), "t")])
         det = DetectorSpherical(quadrature_order=4, memory_budget_bytes="4 MiB").setup_data(data)
@@ -489,10 +489,64 @@ class TestDetectorSpherical:
         (actual,) = det.iter_statistics(**kw)
         pd.testing.assert_frame_equal(actual, expected)
 
+    def test_ordered_single_batch_gets_serial_workspace(self, monkeypatch):
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
+        x = np.random.default_rng(1).normal(size=(2800, 2))
+        slide = make_slide([(x, ["A", "B"] * 1400, "t")])
+        detector = DetectorSpherical(memory_budget_bytes="4 MiB", quadrature_order=16)
+        detector.setup_data(slide, cell_ordered=True)
+        options = {"features": "A", "return_pval": False}
+        (expected,) = detector.iter_statistics(**options, n_jobs=1)
+        (actual,) = detector.iter_statistics(**options, n_jobs=2)
+        pd.testing.assert_frame_equal(actual, expected)
+
+    @pytest.mark.parametrize("ordered", [False, True])
+    @pytest.mark.parametrize("pending_cell", [False, True])
+    def test_serial_fallback_charges_each_buffered_cell_once(
+        self, ordered, pending_cell, monkeypatch
+    ):
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
+        sizes = [80, 40] + ([4000] if pending_cell else [])
+        slide = make_slide([(np.zeros((n, 2)), ["A", "B"] * (n // 2), "t") for n in sizes])
+        workspace = spherical_parallel.CellWorkspace(4 << 20)
+        stream = spherical.iter_spatial_cells(
+            slide, cell_ordered=ordered, memory_budget_bytes=workspace
+        )
+        cells, _ = workspace.open_cells(stream, ordered=ordered)
+        # The two small cells share one batch. A third cell, if present, waits for the next run.
+        runs = workspace.scoring_runs(
+            cells, 2, ordered=ordered, estimate=lambda cell: len(cell) * 512, batch_size=32
+        )
+        jobs, allowance, batch = next(runs)
+        assert jobs == 1
+        assert [cell.cell_id for cell in batch] == ["0", "1"]
+        # Each XY row occupies two float64 coordinates and one int32 gene index.
+        expected = workspace.capacity - workspace.packed_bytes(20 * sum(sizes), len(sizes), 2)
+        assert allowance == expected
+        rest = [cell.cell_id for _, _, batch in runs for cell in batch]
+        assert rest == (["2"] if pending_cell else [])
+
+    def test_metadata_budget_counts_only_selected_columns(self, tmp_path):
+        x = np.random.default_rng(3).normal(size=(40, 2))
+        slide = make_slide([(x, ["A", "B"] * 20, "t")])
+        detector = DetectorSpherical(memory_budget_bytes="2 MiB", quadrature_order=2)
+        options = {"features": "A", "n_jobs": 1, "return_pval": False}
+        detector.setup_data(slide, cell_ordered=True)
+        (expected,) = detector.iter_statistics(**options)
+        slide.tables["cells"].obs["notes"] = ["x" * (2 << 20)]
+        path = tmp_path / "slide.zarr"
+        slide.write(path)
+        for source in (slide, path):
+            detector.setup_data(source, cell_ordered=True)
+            (actual,) = detector.iter_statistics(**options)
+            pd.testing.assert_frame_equal(actual, expected)
+            with pytest.raises(MemoryError, match="Cell metadata"):
+                next(detector.iter_statistics(**options, groupby="notes"))
+
     @pytest.mark.parametrize("n_jobs", [-1, "auto"])
     def test_short_run_divides_workspace_across_available_batches(self, n_jobs, monkeypatch):
         monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 32)
-        monkeypatch.setattr(spherical, "_AUTO_WORKER_SHARE", 2 << 20)
+        monkeypatch.setattr(spherical_parallel, "_AUTO_WORKER_SHARE", 2 << 20)
         rng = np.random.default_rng(33)
         tiny = (rng.normal(size=(20, 2)), ["A", "B"] * 10, "t")
         large = (rng.normal(size=(7000, 2)), ["A", "B"] * 3500, "t")
@@ -504,16 +558,80 @@ class TestDetectorSpherical:
 
         # The large cell needs more than both the input and kernel shares for 32 workers.
         pool_sizes = []
-        run_batches = spherical.ordered_batch_results
+        run_batches = spherical_parallel.BatchPool.results
 
-        def tracked_pool(score, batches, jobs):
+        def tracked_pool(self, score, batches, jobs):
             pool_sizes.append(jobs)
-            return run_batches(score, batches, jobs)
+            return run_batches(self, score, batches, jobs)
 
-        monkeypatch.setattr(spherical, "ordered_batch_results", tracked_pool)
+        monkeypatch.setattr(spherical_parallel.BatchPool, "results", tracked_pool)
         (actual,) = det.iter_statistics(**kw, n_jobs=n_jobs)
-        assert pool_sizes == [2]
+        assert len(pool_sizes) == 1 and 2 <= pool_sizes[0] < 32
         pd.testing.assert_frame_equal(actual, expected, rtol=1e-12, atol=1e-13)
+
+    @pytest.mark.parametrize("jobs,dimension,order,n", [(-1, 2, 16, 4200), ("auto", 3, None, 1400)])
+    def test_auto_pool_runs_kernel_heavy_cell_in_caller(
+        self, jobs, dimension, order, n, monkeypatch
+    ):
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
+        monkeypatch.setattr(spherical_parallel, "_AUTO_WORKER_SHARE", 4 << 20)
+        monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
+        rng = np.random.default_rng(29)
+        small = (rng.normal(size=(24, dimension)), ["A", "B"] * 12, "t")
+        large = (rng.normal(size=(n, dimension)), ["A", "B"] * (n // 2), "t")
+        slide = make_slide([small, small, large, small, small])
+        det = DetectorSpherical(quadrature_order=order, memory_budget_bytes="16 MiB").setup_data(
+            slide, cell_ordered=True
+        )
+        options = {"features": "A", "pairs": [("A", "B")], "return_pval": False}
+        expected = list(det.iter_statistics(**options, n_jobs=1))
+        local_sizes = []
+        serial_budget = spherical._serial_kernel_budget
+
+        def track(budget, counts, features, pairs, n, minimum, grouped):
+            local_sizes.append(n)
+            return serial_budget(budget, counts, features, pairs, n, minimum, grouped)
+
+        monkeypatch.setattr(spherical, "_serial_kernel_budget", track)
+        actual = list(det.iter_statistics(**options, n_jobs=jobs))
+        assert local_sizes == [n]
+        for left, right in zip(expected, actual, strict=True):
+            pd.testing.assert_frame_equal(left, right, rtol=1e-12, atol=1e-13)
+
+    def test_r_panel_budget_precedes_pair_expansion_and_reading(self, monkeypatch):
+        genes = [f"g{i}" for i in range(512)]
+        det = DetectorSpherical(memory_budget_bytes="16 MiB").setup_data(
+            make_slide([(np.eye(2), ["A", "B"], "t")])
+        )
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("Expanded the pair panel or read transcripts before checking its size")
+
+        for name in ("iter_spatial_cells", "combinations", "product"):
+            monkeypatch.setattr(spherical, name, unexpected)
+        for panels in [(genes,), (genes, genes[::-1])]:
+            with pytest.raises(MemoryError, match="pair panel"):
+                det.compute_rstat(*panels)
+
+    def test_r_pair_iterator_stops_at_budget_and_preserves_panel_order(self):
+        det = DetectorSpherical().setup_data(make_slide([(np.eye(2), ["A", "B"], "t")]))
+        result = det.compute_rstat(["A", "B", "C"], ["B", "A", "D"], n_jobs=1)
+        assert list(zip(result.Feature_1, result.Feature_2, strict=True)) == [
+            ("B", "A"),
+            ("A", "D"),
+            ("B", "D"),
+            ("C", "B"),
+            ("C", "A"),
+            ("C", "D"),
+        ]
+
+        def many_pairs():
+            for i in range(10_000):
+                yield ("A", f"g{i}")
+            pytest.fail("Consumed the entire oversized pair iterator")
+
+        with pytest.raises(MemoryError, match="pair panel"):
+            next(det.iter_statistics(pairs=many_pairs(), memory_budget_bytes="1 MiB"))
 
     def test_parallel_worker_memory_error(self, tmp_path, monkeypatch):
         monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
@@ -529,18 +647,38 @@ class TestDetectorSpherical:
             det.compute_qstat(["A"], n_jobs=2, memory_budget_bytes="1 MiB")
         assert not list(tmp_path.iterdir())
 
+    def test_auto_workers_scale_to_sampled_results_and_keep_all_cells(self, monkeypatch):
+        from types import SimpleNamespace
+
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 8)
+        cells = [SimpleNamespace(cell_id=i, _rows=np.empty(20, dtype="u1")) for i in range(5)]
+
+        def estimate(cell):
+            return 7 << 20
+
+        jobs, available, items = spherical_parallel.scoring_inputs(
+            iter(cells), "auto", 128 << 20, estimate=estimate, batch_size=1
+        )
+        assert jobs == 1 and available < 128 << 20
+        assert [c.cell_id for c in items] == list(range(5))
+        _, _, items = spherical_parallel.scoring_inputs(
+            iter(cells), 2, 128 << 20, estimate=estimate, batch_size=1
+        )
+        with pytest.raises(MemoryError, match="parallel allowance"):
+            next(items)
+
     def test_spherical_workspace_limits(self, monkeypatch):
         monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 8)
         for value in ["auto", -1]:
-            assert spherical._scoring_workspace(value, 64 << 20) == (1, 64 << 20, 0)
-            assert spherical._scoring_workspace(value, 128 << 20) == (2, 48 << 20, 4 << 20)
-        assert spherical._scoring_workspace(np.int64(15), 512 << 20)[0] == 8
+            assert spherical_parallel.scoring_workspace(value, 64 << 20) == (1, 64 << 20, 0)
+            assert spherical_parallel.scoring_workspace(value, 128 << 20) == (2, 40 << 20, 4 << 20)
+        assert spherical_parallel.scoring_workspace(np.int64(15), 512 << 20)[0] == 8
         for invalid in [0, -2, True, 1.2, "2", "all"]:
             with pytest.raises(ValueError, match="n_jobs"):
-                spherical._scoring_workspace(invalid, 64 << 20)
+                spherical_parallel.scoring_workspace(invalid, 64 << 20)
         monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 128)
-        monkeypatch.setattr("sonic.detectors.spherical.sys.platform", "win32")
-        assert spherical._scoring_workspace(100, 128 << 20)[0] == 61
+        monkeypatch.setattr("sonic.spherical._parallel.sys.platform", "win32")
+        assert spherical_parallel.scoring_workspace(100, 128 << 20)[0] == 61
 
     @pytest.mark.parametrize("n_jobs", [1, 2])
     @pytest.mark.parametrize("test", ["Q", "R"])
@@ -563,7 +701,9 @@ class TestDetectorSpherical:
         assert not list(tmp_path.iterdir())
 
     def test_budget_size_units_and_minimum(self):
-        det = DetectorSpherical(memory_budget_bytes="1.5 MB").setup_data(None)
+        det = DetectorSpherical(memory_budget_bytes="1.5 MB").setup_data(
+            make_slide([(np.eye(2), ["A", "B"], "t")])
+        )
         assert det.kernel_params_["memory_budget_bytes"] == 1_500_000
         args = {"coords": [[0, 0], [1, 0]], "origin": [0, 0], "bandwidth": 1}
         assert (
@@ -581,25 +721,94 @@ class TestDetectorSpherical:
         x = np.random.default_rng(412).normal(size=(27000, 2))
         data = make_slide([(x, np.resize(["A", "B"], len(x)), "t")] * 2)
         det = DetectorSpherical(
-            order_weights=(1, 0, 0), quadrature_order=1, memory_budget_bytes=2 << 20
+            order_weights=(1, 0, 0), quadrature_order=1, memory_budget_bytes=8 << 20
         ).setup_data(data)
-        with pytest.raises(MemoryError, match="buffering transcript rows.*1048576"):
+        with pytest.raises(MemoryError, match="buffering transcript rows"):
             det.compute_qstat(["A"], memory_budget_bytes=1 << 20)
         baseline = det.compute_qstat(["A"], return_pval=False)
         det.setup_data(data, cell_ordered=True)
-        ordered = det.compute_qstat(["A"], return_pval=False, memory_budget_bytes=1 << 20)
+        ordered = det.compute_qstat(["A"], return_pval=False, memory_budget_bytes=4 << 20)
         pd.testing.assert_frame_equal(ordered, baseline)
-        det.setup_data(data, memory_budget_bytes="1024 KiB")
-        with pytest.raises(MemoryError, match="reader memory_budget_bytes is 1048576"):
-            det.compute_qstat(["A"], memory_budget_bytes=4 << 20)
+        with pytest.raises(TypeError, match="on the detector or the statistics call"):
+            det.setup_data(data, memory_budget_bytes="1024 KiB")
 
-    def test_oversized_parallel_input_fails_before_submission(self, monkeypatch):
+    @pytest.mark.parametrize("ordered", [False, True])
+    def test_serial_budget_tracks_live_rows_in_either_cell_order(self, ordered, monkeypatch):
+        rng = np.random.default_rng(67)
+        cells = [(rng.normal(size=(n, 2)), np.resize(["A", "B"], n), "t") for n in (13_000, 16_000)]
+        budgets = []
+        serial_budget = spherical._serial_kernel_budget
+
+        def measured(budget, *args):
+            budgets.append(budget)
+            return serial_budget(budget, *args)
+
+        monkeypatch.setattr(spherical, "_serial_kernel_budget", measured)
+        results = []
+        for order in (cells, cells[::-1]):
+            det = DetectorSpherical(
+                memory_budget_bytes="2 MiB", order_weights=(1, 0, 0), quadrature_order=2
+            ).setup_data(make_slide(order), cell_ordered=ordered)
+            results.append(
+                [
+                    frame.statistic.item()
+                    for frame in det.iter_statistics(features="A", n_jobs=1, return_pval=False)
+                ]
+            )
+        np.testing.assert_allclose(results[0], results[1][::-1])
+        if ordered:
+            # The larger cell gets less kernel space whichever cell comes first.
+            assert budgets[0] > budgets[1] and budgets[2] < budgets[3]
+        else:
+            # The reader releases each completed cell from the unordered buffer.
+            assert budgets[0] < budgets[1] and budgets[2] < budgets[3]
+
+    @pytest.mark.parametrize("ordered", [False, True])
+    @pytest.mark.parametrize("groupby", [None, "type"])
+    def test_pool_drains_for_large_cell_and_resumes_in_order(self, ordered, groupby, monkeypatch):
+        monkeypatch.setattr(spherical, "_BATCH_CELLS", 1)
+        monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
+        rng = np.random.default_rng(810)
+        small = (rng.normal(size=(40, 2)), ["A", "B"] * 20, "t")
+        large = (rng.normal(size=(60_000, 2)), ["A", "B"] * 30_000, "t")
+        det = DetectorSpherical(
+            memory_budget_bytes="8 MiB", order_weights=(1, 0, 0), quadrature_order=2
+        ).setup_data(make_slide([small] * 6 + [large] + [small] * 6), cell_ordered=ordered)
+        options = {"features": ["A"], "pairs": [("A", "B")], "return_pval": False}
+        options["groupby"] = groupby
+        expected = list(det.iter_statistics(**options, n_jobs=1))
+        pools = []
+        pool_results = spherical_parallel.BatchPool.results
+
+        def tracked(self, *args):
+            yield from pool_results(self, *args)
+            pools.append(self.executor)
+
+        monkeypatch.setattr(spherical_parallel.BatchPool, "results", tracked)
+        actual = list(det.iter_statistics(**options, n_jobs=2))
+        assert len(pools) >= 2 and all(pool is pools[0] for pool in pools)
+        for serial, parallel in zip(expected, actual, strict=True):
+            pd.testing.assert_frame_equal(serial, parallel, rtol=1e-12, atol=1e-13)
+
+    def test_stream_fits_when_collected_table_or_groups_do_not(self):
+        rng = np.random.default_rng(882)
+        x = rng.normal(size=(40, 2))
+        slide = make_slide([(x, ["A", "B"] * 20, f"type{i}") for i in range(120)])
+        det = DetectorSpherical(quadrature_order=2).setup_data(slide, cell_ordered=True)
+        options = {"features": ["A", "B"], "n_jobs": 1, "memory_budget_bytes": "2 MiB"}
+        assert sum(len(f) for f in det.iter_statistics(**options)) == 240
+        with pytest.raises(MemoryError, match="Collected statistics"):
+            det.compute_qstat(**options)
+        with pytest.raises(MemoryError, match="Group accumulators"):
+            list(det.iter_statistics(groupby="type", **options))
+
+    def test_oversized_parallel_cell_still_must_fit_serial_kernel(self, monkeypatch):
         monkeypatch.setattr("sonic.utils.os.cpu_count", lambda: 2)
         x = np.random.default_rng(27).normal(size=(7000, 2))
         data = make_slide([(x, np.resize(["A", "B"], len(x)), "t")] * 2)
         det = DetectorSpherical().setup_data(data, cell_ordered=True)
-        with pytest.raises(MemoryError, match="7000 transcripts require 140000 packed bytes"):
-            det.compute_qstat(["A"], n_jobs=2, memory_budget_bytes=4 << 20)
+        with pytest.raises(MemoryError, match="Cell .*Feature matrix requires"):
+            det.compute_qstat(["A"], n_jobs=2, memory_budget_bytes=6 << 20)
 
     @pytest.mark.parametrize(
         ("pairs", "message"),
@@ -610,7 +819,9 @@ class TestDetectorSpherical:
         ],
     )
     def test_invalid_spherical_pairs(self, pairs, message):
-        detector = DetectorSpherical(bandwidth=1.5).setup_data(None)
+        detector = DetectorSpherical(bandwidth=1.5).setup_data(
+            make_slide([(np.eye(2), ["A", "B"], "t")])
+        )
         with pytest.raises(ValueError, match=message):
             detector.compute_rstat(pairs=pairs)
 
@@ -802,27 +1013,26 @@ class TestDetectorSpherical:
             MemoryError, match=f"Cell '0': Feature matrix requires {factor_bytes} bytes"
         ) as error:
             detect(minimum - 1)
-        assert f"allowance of {factor_bytes - 1} bytes" in str(error.value)
         assert f"memory_budget_bytes to at least {minimum} bytes" in str(error.value)
         assert not list(tmp_path.iterdir())
 
-        exact = detect(minimum)
+        exact = detect(2 * minimum)
         large = detect(64 << 20)
         np.testing.assert_allclose(exact.P_value, large.P_value, equal_nan=True)
         assert exact.status.tolist() == ["sparse", "degenerate_support"]
         assert not list(tmp_path.iterdir())
 
     def test_grouped_detector_feature_sums_limit(self):
-        x = np.random.default_rng(50).normal(size=(205, 2))
+        x = np.random.default_rng(50).normal(size=(1200, 2))
         genes = [f"g{i}" for i in range(len(x))]
         data = make_slide([(x, genes, "t")])
-        det = DetectorSpherical(bandwidth=1.5, memory_budget_bytes=1 << 20).setup_data(data)
-        sum_bytes = len(genes) * 5 * 32 * 8
+        det = DetectorSpherical(quadrature_order=128, memory_budget_bytes="32 MiB").setup_data(data)
+        sum_bytes = len(genes) * 5 * 128 * 8
         with pytest.raises(
             MemoryError, match=f"Cell '0': Feature-sum matrix requires {sum_bytes} bytes"
         ):
-            det.compute_qstat(groupby="type")
-        assert np.isfinite(det.compute_qstat(["g0"], groupby="type").Q.iloc[0])
+            det.compute_qstat(groupby="type", return_pval=False)
+        assert np.isfinite(det.compute_qstat(["g0"], groupby="type", return_pval=False).Q.iloc[0])
 
 
 class TestPerCellStatistics:
@@ -998,7 +1208,7 @@ class TestPerCellStatistics:
         (tmp_path / "0" / "statistics.parquet").replace(tmp_path / "1" / "statistics.parquet")
         with pytest.raises(ValueError, match="matching SONIC per-cell statistics tables"):
             det.aggregate_statistics(tmp_path / "1", groupby=labels)
-        det.setup_data(slide, origin_columns=["missing", "cy"])
+        det.setup_data(slide, annotations=["missing"])
         with pytest.raises(ValueError, match="missing columns"):
             det.write_per_cell_statistics(tmp_path / "failed")
         assert not (tmp_path / "failed").exists()

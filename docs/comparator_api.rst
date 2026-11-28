@@ -26,6 +26,11 @@ Prepare spectra
 Inspect results
 ---------------
 
+After fitting, ``cmp.bin_index_.iloc[j]`` describes ``cmp.spectra_[..., j]``.
+Each row gives the lower and upper radial frequency in cycles per spatial
+unit. For directional spectra, it also gives the angle center and width in
+degrees in the aligned frame.
+
 .. automethod:: _ComparatorBase.estimate_null_covariance
 .. automethod:: _ComparatorBase.effective_rank
 .. automethod:: _ComparatorBase.explain_spectrum

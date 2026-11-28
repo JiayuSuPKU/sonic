@@ -127,6 +127,44 @@ def _binary_mask(data, j):
     return col.astype(bool)
 
 
+def _basis_layout(points, origin, bandwidth, order_weights, quadrature_order, *, check_points):
+    """Resolve the kernel dimensions for construction and worker memory planning."""
+    if (
+        np.asarray(bandwidth).ndim != 0
+        or np.asarray(bandwidth).dtype.kind not in "fiu"
+        or not np.isfinite(bandwidth)
+        or bandwidth <= 0
+    ):
+        raise ValueError("bandwidth must be finite and positive")
+    weights = np.asarray(order_weights)
+    if weights.dtype.kind not in "fiu":
+        raise ValueError("order_weights must be real numbers")
+    weights = weights.astype(float)
+    if (
+        weights.shape != (3,)
+        or not np.isfinite(weights).all()
+        or np.any(weights < 0)
+        or not np.any(weights > 0)
+    ):
+        raise ValueError(
+            "order_weights must contain three finite nonnegative weights with positive total"
+        )
+    if check_points or quadrature_order is None:
+        radius = 0.0
+        for i in range(0, len(points), 2048):
+            lengths = np.linalg.norm(points[i : i + 2048] - origin, axis=1)
+            if not np.isfinite(lengths).all():
+                raise ValueError("Nonfinite molecule coordinates or radius")
+            radius = max(radius, lengths.max())
+    order = (
+        max(32, int(np.ceil(4 * radius / bandwidth + 12)))
+        if quadrature_order is None
+        else _require_integer(quadrature_order, "quadrature_order")
+    )
+    dims = (1, 2, 2) if points.shape[1] == 2 else (1, 3, 5)
+    return order, np.where(weights > 0, dims, 0), weights
+
+
 class SphericalKernel(Kernel):
     """Build a Fourier-Bessel kernel for one cell in two or three dimensions.
 
@@ -200,40 +238,12 @@ class SphericalKernel(Kernel):
             or not np.isfinite(center).all()
         ):
             raise ValueError("origin must contain one finite physical coordinate per axis")
-        if (
-            np.asarray(bandwidth).ndim != 0
-            or np.asarray(bandwidth).dtype.kind not in "fiu"
-            or not np.isfinite(bandwidth)
-            or bandwidth <= 0
-        ):
-            raise ValueError("bandwidth must be finite and positive")
-        weights = np.asarray(order_weights)
-        if weights.dtype.kind not in "fiu":
-            raise ValueError("order_weights must be real numbers")
-        weights = weights.astype(float)
-        if (
-            weights.shape != (3,)
-            or not np.isfinite(weights).all()
-            or np.any(weights < 0)
-            or not np.any(weights > 0)
-        ):
-            raise ValueError(
-                "order_weights must contain three finite nonnegative weights with positive total"
-            )
         self.memory_budget_bytes = _parse_memory_budget(memory_budget_bytes, minimum_bytes=1 << 20)
         if self.n < 2:
             raise DegenerateSupport("At least two molecules are required")
         self.origin = center.astype(float)
-        radius = 0.0
-        for i in range(0, self.n, 2048):
-            lengths = np.linalg.norm(points[i : i + 2048] - self.origin, axis=1)
-            if not np.isfinite(lengths).all():
-                raise ValueError("Nonfinite molecule coordinates or radius")
-            radius = max(radius, lengths.max())
-        self.quadrature_order = (
-            max(32, int(np.ceil(4 * radius / bandwidth + 12)))
-            if quadrature_order is None
-            else _require_integer(quadrature_order, "quadrature_order")
+        self.quadrature_order, dims, weights = _basis_layout(
+            points, self.origin, bandwidth, order_weights, quadrature_order, check_points=True
         )
         self._finite_laws = {}
         self.method = "spherical"
@@ -244,8 +254,6 @@ class SphericalKernel(Kernel):
         }
         # SphericalKernel is low-rank by design, K = UU^T.
         # The factor U has sum(dims) columns per evaluated frequency.
-        dims = (1, 2, 2) if self.dimension == 2 else (1, 3, 5)
-        dims = np.where(weights > 0, dims, 0)
         width = self.quadrature_order * int(dims.sum())
         self._check_workspace("Radial quadrature workspace", 128 * width)
         self._check_workspace("Feature matrix", 8 * self.n * width, divisor=2)

@@ -134,7 +134,7 @@ class SphericalTransform:
     band_edges : array
         Radial frequency limits in cycles per unit of length. Start at zero or above.
         List the limits in increasing order. Use the same limits for all cells you compare.
-    dimension : {2, 3}, default 3
+    dimension : {2, 3}, default 2
         Use polar Fourier modes in 2D or spherical harmonics in 3D.
     max_order : int, default 4
         Highest angular degree to measure. The result gives power for each degree.
@@ -197,7 +197,7 @@ class SphericalTransform:
         self,
         band_edges,
         *,
-        dimension=3,
+        dimension=2,
         max_order=4,
         backend="direct",
         quadrature_order=4,
@@ -620,6 +620,7 @@ class SphericalTransform:
                 "backend": self.backend,
                 "band_edges": self.band_edges.copy(),
                 "quadrature_order": self.quadrature_order,
+                "min_label_count": self.min_label_count,
                 "max_order": self.max_order,
                 "signal": "mean_centred_binary_labels",
                 "radial_measure": "uniform_df_band_mean",

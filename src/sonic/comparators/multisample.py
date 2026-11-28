@@ -147,6 +147,7 @@ def _compare_two_group_profiles(  # noqa: C901 — input validation and statisti
     max_exact_permutations=10000,
     integration_tol=1e-6,
     random_state=None,
+    allow_empty=False,
 ):
     """Validate binary inputs, select the statistic, and build one result table."""
     null = _resolve_profile_null(null, statistic, covariance)
@@ -205,6 +206,7 @@ def _compare_two_group_profiles(  # noqa: C901 — input validation and statisti
             max_exact_permutations=max_exact_permutations,
             integration_tol=integration_tol,
             random_state=random_state,
+            allow_empty=allow_empty,
         )
     result = _comparison_frame(
         spectra.shape[1], gene_names, observed, pvals, extra=extra, attrs=metadata
@@ -533,6 +535,7 @@ def compare_two_groups_masked(
     *,
     covariance: str | None = None,
     integration_tol: float = 1e-6,
+    allow_empty: bool = False,
 ) -> pd.DataFrame:
     """Compare each gene's power spectrum between groups using its observed samples.
 
@@ -581,6 +584,10 @@ def compare_two_groups_masked(
         if you omit ``null``. For other calibrations, leave this as ``None``.
     integration_tol : float, default 1e-6
         Target absolute error for numerical integration of rotation p-values.
+    allow_empty : bool, default False
+        For plug-in and rotation L2 tests, return rows with missing statistics
+        if no gene qualifies. Include the effective rank, residual degrees of
+        freedom, and observation count for each gene.
 
     Returns
     -------
@@ -627,6 +634,7 @@ def compare_two_groups_masked(
         n_perm=n_perm,
         max_exact_permutations=max_exact_permutations,
         integration_tol=integration_tol,
+        allow_empty=allow_empty,
         random_state=random_state,
         min_samples_per_group=min_samples_per_group,
     )
@@ -760,6 +768,7 @@ def compare_glm_masked(
     covariance: str | None = None,
     null: str | None = None,
     integration_tol: float = 1e-6,
+    allow_empty: bool = False,
 ) -> pd.DataFrame:
     """Test a linear contrast in each gene's power spectrum using its observed samples.
 
@@ -805,6 +814,10 @@ def compare_glm_masked(
         For ``'log_t_cauchy'``, the only calibration is ``'analytic'`` (default).
     integration_tol : float, default 1e-6
         Target absolute error for numerical integration of rotation p-values.
+    allow_empty : bool, default False
+        For plug-in and rotation L2 tests, return rows with missing statistics
+        if no gene qualifies. Include the effective rank, residual degrees of
+        freedom, and observation count for each gene.
 
     Returns
     -------
@@ -865,6 +878,7 @@ def compare_glm_masked(
             freq_weights=freq_weights,
             normalize_shape=normalize_shape,
             integration_tol=integration_tol,
+            allow_empty=allow_empty,
             min_resid_df=min_resid_df,
         )
     else:

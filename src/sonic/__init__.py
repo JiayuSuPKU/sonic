@@ -20,7 +20,8 @@ The public top-level API is organised in four layers:
    :class:`DetectorSpherical` streams segmented transcript points from SpatialData.
 4. **Comparators** — cross-sample pattern comparison:
    :class:`ComparatorIrregular` on a list of AnnData (NUFFT backend);
-   :class:`ComparatorGrid` on a list of SpatialData (FFT backend).
+   :class:`ComparatorGrid` on a list of SpatialData (FFT backend);
+   :class:`ComparatorSpherical` on segmented transcript points.
 """
 
 import logging
@@ -42,7 +43,7 @@ except ImportError:  # _version.py absent — source checkout without a build st
         __version__ = "0.0.0+unknown"
 
 from sonic.api import Comparator, Detector
-from sonic.comparators import ComparatorGrid, ComparatorIrregular
+from sonic.comparators import ComparatorGrid, ComparatorIrregular, ComparatorSpherical
 from sonic.detectors.grid import DetectorGrid
 from sonic.detectors.irregular import DetectorIrregular
 from sonic.detectors.spherical import DetectorSpherical
@@ -74,6 +75,7 @@ __all__ = [
     # Cross-sample
     "ComparatorIrregular",
     "ComparatorGrid",
+    "ComparatorSpherical",
     # Factories — type-dispatched discovery face on the four classes above
     "Detector",
     "Comparator",

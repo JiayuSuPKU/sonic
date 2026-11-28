@@ -43,6 +43,7 @@ EXPECTED_ALL: list[str] = [
     # Cross-sample
     "ComparatorIrregular",
     "ComparatorGrid",
+    "ComparatorSpherical",
     # Factories
     "Detector",
     "Comparator",
@@ -100,6 +101,7 @@ _CANONICAL_PATHS: dict[str, tuple[str, str]] = {
     "DetectorGrid": ("sonic.detectors.grid", "DetectorGrid"),
     "ComparatorIrregular": ("sonic.comparators", "ComparatorIrregular"),
     "ComparatorGrid": ("sonic.comparators", "ComparatorGrid"),
+    "ComparatorSpherical": ("sonic.comparators", "ComparatorSpherical"),
     "Detector": ("sonic.api", "Detector"),
     "Comparator": ("sonic.api", "Comparator"),
 }

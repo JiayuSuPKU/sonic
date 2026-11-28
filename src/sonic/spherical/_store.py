@@ -339,7 +339,7 @@ def write_profile_summaries(path, sums):
     """Write the cell counts and scaled power sums to a Parquet file.
 
     Each row identifies a unit, its optional group, and a gene. It contains
-    the contributor count and both power sums. File metadata records the
+    the contributing cell count (``n_cells``) and both power sums. File metadata records the
     spectral grid, the origin convention, and the power scaling rule.
 
     Parameters
@@ -372,7 +372,7 @@ def write_profile_summaries(path, sums):
         [
             ("unit_labels", pa.struct(list(labels.schema))),
             ("gene", gene_type),
-            ("contributors", pa.int64()),
+            ("n_cells", pa.int64()),
             ("power_sum", pa.list_(pa.float64(), sums.bins)),
             ("null_power_sum", pa.list_(pa.float64(), sums.bins)),
         ],

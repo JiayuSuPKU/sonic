@@ -1,5 +1,5 @@
-Spherical detection of transcript localization
-==============================================
+Spherical analysis of transcript localization
+=============================================
 
 Use :class:`~sonic.detectors.spherical.DetectorSpherical` to ask two questions
 about a segmented cell. **Q** tests whether one gene's transcripts have a
@@ -12,9 +12,9 @@ other transcript.
 Run Q and R on SpatialData
 --------------------------
 
-Start with a SpatialData object or a path to its local Zarr store. This example
-uses two kidney genes and a cell-type annotation in the cell table. Replace
-the path, gene names and annotation with those in your dataset.
+Start with a SpatialData object or a local Zarr store that contains transcript
+points and a cell table. Replace ``study.zarr``, ``GENE_A``, ``GENE_B`` and the
+``cell_type`` column with the corresponding names in your dataset.
 In a Python script, guard setup, scoring and file writes so that only the
 main process runs them.
 
@@ -23,11 +23,11 @@ main process runs them.
    from sonic import DetectorSpherical
 
    if __name__ == "__main__":
-       path = "kidney.zarr"
-       genes = ["LRP2", "ALDOB"]
-       pairs = [("LRP2", "ALDOB")]
+       path = "study.zarr"
+       genes = ["GENE_A", "GENE_B"]
+       pairs = [("GENE_A", "GENE_B")]
        detector = DetectorSpherical().setup_data(
-           path, qv_key="qv", min_qv=20, min_cell_molecules=500, min_gene_count=5
+           path, min_cell_molecules=500, min_gene_count=5
        )
 
        q = detector.compute_qstat(features=genes)
@@ -52,20 +52,20 @@ Input coordinates and cell selection
   as fallbacks. Cell IDs must match the corresponding column or the index of
   the ``cells`` table. Override the names with ``points_key``, ``table_key``,
   ``feature_key`` and ``cell_key`` in ``setup_data``.
-* **Origin and units.** The default is a 2D polar analysis around
-  ``nucleus_centroid_x`` and ``nucleus_centroid_y``. For 3D spherical analysis,
-  pass ``dimension=3`` and supply a measured ``z`` coordinate and
-  ``nucleus_centroid_z``. All axes and centroids must use micrometres in
+* **Origin and units.** With ``dimension="auto"``, the detector selects 3D if
+  both the transcripts and the selected origin have X, Y and Z. XYZ transcripts
+  with only nuclear XY centroids give a 2D analysis. Set ``dimension=2`` to
+  project onto XY or ``dimension=3`` to require XYZ. Inspect ``dimension_``
+  after setup. All axes and centroids must use micrometres in
   the same coordinate system (default ``global``). Use ``origin_kind="cell"``
   for cell centroids or ``origin_columns`` for custom column names. The
   detector subtracts the supplied origin and retains physical distances.
 * **Filtering.** Use ``cell_ids`` to select cells or ``valid_origin_key`` to
   skip cells whose centroid validity flag is false or missing. Set ``qv_key``
   to enable transcript quality filtering (``min_qv=20`` by default).
-  The example keeps cells with at least 500 quality-passing transcripts
-  and tests each gene with at least 5 copies in that cell.
-  All quality-passing transcripts in a retained cell contribute
-  to the background.
+  The example keeps cells with at least 500 transcripts and tests genes
+  with at least 5 copies in a cell. All retained transcripts contribute to
+  that cell's background.
 
 See :func:`~sonic.spherical.data.iter_spatial_cells` for all reader options.
 
@@ -105,11 +105,11 @@ Regroup per-cell Q and R results
 
 Per-cell results can also be converted to population-level Q and R results post hoc
 for any grouping of those cells. To enable this, we will write two files in the local
-``kidney_stats`` directory.
+``cell_stats`` directory.
 
 .. code-block:: python
 
-   detector.write_per_cell_statistics("kidney_stats", features=genes, pairs=pairs)
+   detector.write_per_cell_statistics("cell_stats", features=genes, pairs=pairs)
 
 * ``cells.parquet`` lists every retained cell, its molecule count, and the
   cell-specific information used to calibrate the tests.
@@ -123,8 +123,8 @@ annotations by cell ID and give every retained cell a group label.
 
 .. code-block:: python
 
-   by_type = DetectorSpherical.aggregate_statistics("kidney_stats", groupby=annotations["cell_type"])
-   by_subtype = DetectorSpherical.aggregate_statistics("kidney_stats", groupby=annotations["subtype"])
+   by_type = DetectorSpherical.aggregate_statistics("cell_stats", groupby=annotations["cell_type"])
+   by_subtype = DetectorSpherical.aggregate_statistics("cell_stats", groupby=annotations["subtype"])
 
 .. _spherical-kernel-guide:
 
@@ -170,8 +170,8 @@ and a matching array of gene labels, you can reuse its kernel directly.
    from sonic import SphericalKernel, spatial_q_test, spatial_r_test
 
    kernel = SphericalKernel(xy_um, origin=nuclear_centroid_um, bandwidth=1.5)
-   q_score, p_q = spatial_q_test(gene_labels == "LRP2", kernel)
-   r_score, p_r = spatial_r_test(gene_labels == "LRP2", gene_labels == "ALDOB", kernel)
+   q_score, p_q = spatial_q_test(gene_labels == "GENE_A", kernel)
+   r_score, p_r = spatial_r_test(gene_labels == "GENE_A", gene_labels == "GENE_B", kernel)
 
 .. _spherical-fixed-count:
 
@@ -275,7 +275,7 @@ and yields the group frames after reading all cells.
 
 The three scoring methods default to ``n_jobs=-1``. This schedules complete
 cells across available processes within the scoring workspace. A single
-batch runs in the caller with the full scoring budget, avoiding process startup. Pass ``n_jobs=1`` for
+batch runs in the caller with the available scoring workspace, avoiding process startup. Pass ``n_jobs=1`` for
 serial scoring, including when an outer workflow already distributes the work.
 Frames follow serial order. Group p-values and BH adjustments are computed
 after the parent merges all contributing batches.
@@ -290,26 +290,11 @@ Pass the same keyword to a statistics method to override it for that call::
 
    detector.compute_qstat(genes, n_jobs=4, memory_budget_bytes="256 MiB")
 
-With one worker the kernel gets the full budget. With multiple workers,
-the budget is divided equally among them. Three quarters of each share goes
-to the kernel. The remainder allows for two queued input batches per worker
-and their transport copies.
-A cell dispatched to a worker that exceeds the input allowance raises ``MemoryError`` before submission.
-Use fewer workers to give each cell more workspace.
-
-The reader also uses the effective call budget as its packed-row limit.
-A smaller ``setup_data(memory_budget_bytes=...)`` can further restrict the reader.
-Use ``cell_ordered=True`` when transcripts follow cell-table order across all
-input partitions. The reader then buffers one cell at a time. Unordered
-input requires enough space for all retained rows before the first cell can be
-scored. Both paths raise ``MemoryError`` on overflow and keep rows in memory.
-The reader estimates 512 bytes per input row for decoding and coordinate conversion.
-Each conversion batch has at most ``min(262_144, memory_budget_bytes // 512)`` rows.
-A 32 MiB reader budget allows 65,536 rows. Budgets of 128 MiB or more allow
-262,144 rows. This ceiling limits temporary arrays when buffering complete cells
-requires more memory. Actual process memory also includes the buffered cells and metadata.
-For a local Zarr path the limit applies to the Parquet scan. For in-memory SpatialData
-it applies after Dask loads a partition. The reader joins cell fragments before scoring.
+The detector and comparator share a memory policy. Each compute call has one
+estimated workspace budget, with a default of 2 GiB.
+Use fewer workers or raise the call budget if its work arrays do not fit.
+For ordered input, pass ``cell_ordered=True`` when all partitions follow the
+cell table order.
 
 The detector keeps a molecule-by-feature matrix for one cell in RAM. Only
 degrees with positive weights occupy columns. For a radial-only analysis, set
@@ -320,7 +305,7 @@ matrix one third when needed, and the detector's per-gene sums one quarter.
 Each limit applies to an individual allocation. A ``MemoryError`` identifies
 the cell and the minimum kernel allowance for that allocation. Reader buffers
 can coexist with worker allocations. Metadata, process overhead, input partitions
-and collected results also contribute to peak RSS. The automatic radial quadrature
+and results retained by the caller also contribute to peak RSS. The automatic radial quadrature
 uses :math:`\max(32,\lceil 4r_{\max}/h + 12\rceil)` points for maximum
 radius :math:`r_{\max}` and bandwidth :math:`h`. To check numerical convergence
 on selected cells, rerun with twice the reported ``quadrature_order``.
@@ -351,7 +336,7 @@ sign of the degree-zero coefficient. ``profile.null_power`` gives the expected
 power under fixed counts as a separate diagnostic. Check ``profile.valid`` for
 labels with enough transcripts of both classes (default 20 each). For 3D,
 supply XYZ positions, an XYZ centroid and ``dimension=3``. The standalone
-transform defaults to direct evaluation and also supports ``backend="nufft3"``.
+transform defaults to 2D and direct evaluation. It also supports ``backend="nufft3"``.
 
 .. _spherical-null-moments:
 
@@ -426,3 +411,42 @@ score normalization and subtracting the squared null mean gives
    \operatorname{Var}_0(R) &= M_R/[v(a)v(b)] - \rho^2,\qquad
      \rho=-\sqrt{ab/[(n-a)(n-b)]}.
    \end{aligned}
+
+Compare spectra between cell types or conditions
+------------------------------------------------
+
+Use :class:`~sonic.ComparatorSpherical` to test whether a gene's localization
+differs between groups. Each eligible cell contributes equally to its unit's
+mean spectrum. DF compares log power across radial frequencies and angular
+orders. DF-norm compares each bin's share of total power.
+When gene counts differ between groups, compare observed power in ``spectra_``
+with the sampling baseline in ``null_spectra_``.
+
+To compare two cell types across donors, the cell table needs a donor ID
+and a cell-type label for each cell. The example uses ``donor_id`` and
+``cell_type``. Replace ``type_A`` and ``type_B`` with the labels to compare.
+
+.. code-block:: python
+
+   from sonic import ComparatorSpherical
+
+   cmp = ComparatorSpherical("study.zarr", gene_names=["GENE_A", "GENE_B"], min_label_count=5)
+   cmp.compute_spectra(unit_key="donor_id", groupby="cell_type", min_cells=5)
+   cell_type = cmp.profile_index_["cell_type"]
+   labels = cell_type[cell_type.isin(["type_A", "type_B"])]
+   result = cmp.test_diff_freq(
+       labels, paired=True, normalize_shape=True, statistic="log_t_cauchy"
+   )
+   print(result[["Feature", "n_pairs", "Best_bin", "P_adj"]])
+
+For each gene, ``n_pairs`` counts donors with enough contributing cells of
+both types. ``Best_bin`` indexes the radial band and angular order in
+``cmp.bin_index_``. A positive ``Estimate_per_bin`` means a higher mean log
+power share in the first sorted label (``type_A`` here). ``P_adj`` gives the
+p-value adjusted across tested genes.
+
+For a two-condition study with different donors in each condition, fit with
+``unit_key="donor_id"`` and ``groupby="condition"``, then pass the condition
+labels to ``test_diff_freq()`` with ``paired=False``. If each donor supplies
+both conditions, use ``paired=True``. On a single slide, a tissue-region ID
+can serve as the unit for a paired cell-type comparison within that slide.

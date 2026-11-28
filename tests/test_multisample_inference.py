@@ -293,6 +293,20 @@ class TestLiuCalibration:
 class TestPermutationCalibration:
     """Exact and sampled binary permutation tails."""
 
+    def test_large_unit_permutations_stream_and_keep_group_sizes(self):
+        labels = np.repeat([0, 1], 2500)
+        draws, exact = l2._make_label_permutations(
+            labels, 1000, np.random.default_rng(1), max_exact_permutations=0
+        )
+        assert not isinstance(draws, np.ndarray)
+        assert len(draws) == 1000
+        assert not exact
+        first = [row.copy() for row in itertools.islice(draws, 3)]
+        for saved, replay in zip(first, itertools.islice(draws, 3), strict=True):
+            np.testing.assert_array_equal(saved, replay)
+            assert np.bincount(replay).tolist() == [2500, 2500]
+        assert np.bincount(labels).tolist() == [2500, 2500]
+
     @pytest.mark.parametrize("masked", [False, True])
     @pytest.mark.parametrize("exact", [False, True])
     def test_permutation_tail_uses_exact_or_sampled_correction(self, masked, exact):
@@ -913,6 +927,23 @@ class TestCovarianceEstimation:
 
 class TestConditionalRotation:
     """Conditional tails, invariance, eligibility, and deterministic streaming."""
+
+    @pytest.mark.parametrize(
+        ("n", "null", "expected"),
+        [(2000, "rotation", 0), (2001, "rotation", 1), (2001, "plugin", 0)],
+    )
+    def test_rotation_warning_uses_comparison_sample_size(self, n, null, expected):
+        groups = np.arange(n) % 2
+        mask = np.zeros((n, 2), dtype=bool)
+        mask[:6, 0] = True
+        mask[:8, 1] = True
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compare_two_groups_masked(np.ones((n, 2, 1)), groups, mask, null=null)
+        messages = [str(w.message) for w in caught if "rotation test can be slow" in str(w.message)]
+        assert len(messages) == expected
+        if expected:
+            assert f"n={n}" in messages[0]
 
     @pytest.mark.parametrize("shape_only", [False, True], ids=["DF", "DF-norm"])
     def test_constant_companion_bin_retains_student_tail(self, shape_only):

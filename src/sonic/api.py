@@ -37,7 +37,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from sonic.comparators import ComparatorGrid, ComparatorIrregular
+from sonic.comparators import ComparatorGrid, ComparatorIrregular, ComparatorSpherical
 from sonic.detectors.grid import DetectorGrid
 from sonic.detectors.irregular import DetectorIrregular
 from sonic.detectors.spherical import DetectorSpherical
@@ -131,7 +131,7 @@ def Detector(data: Any, **kwargs: Any) -> Any:  # noqa: N802 - factory mimics cl
 
 
 def Comparator(  # noqa: N802 - factory mimics class names
-    data_list: Sequence[Any], **kwargs: Any
+    data_list: Sequence[Any] | Path, **kwargs: Any
 ) -> Any:
     """Create a comparator for a set of biological samples.
 
@@ -142,11 +142,14 @@ def Comparator(  # noqa: N802 - factory mimics class names
     **kwargs
         Options for :class:`~sonic.comparators.irregular.ComparatorIrregular`
         (irregular coordinates) or :class:`~sonic.comparators.grid.ComparatorGrid`
-        (regular grids).
+        (regular grids). For transcript SpatialData or backed Zarr paths, use
+        ``backend="spherical"`` and the options of
+        :class:`~sonic.comparators.spherical.ComparatorSpherical`, such as
+        ``dimension``, ``freq_edges``, and ``transform_backend``.
 
     Returns
     -------
-    ComparatorIrregular or ComparatorGrid
+    ComparatorIrregular, ComparatorGrid or ComparatorSpherical
         Use ``compute_spectra()`` before testing gene power or mean expression.
         Use ``compute_cross_spectra(pairs)`` before testing gene pairs.
         Supply the sample design when you call a test.
@@ -162,11 +165,18 @@ def Comparator(  # noqa: N802 - factory mimics class names
     >>> comparison = Comparator([control1, control2, case1, case2]).compute_spectra()
     >>> results = comparison.test_diff_freq([0, 0, 1, 1])
     """
-    items = list(data_list)
+    items = [data_list] if isinstance(data_list, (str, Path)) else list(data_list)
     if len(items) == 0:
         raise TypeError(
             f"Comparator requires a non-empty list of samples; {_supported_types_msg()}."
         )
+    if kwargs.get("backend") == "spherical":
+        if not all(isinstance(item, (str, Path)) or _is_spatialdata(item) for item in items):
+            raise TypeError(
+                "The spherical comparator requires SpatialData objects or local Zarr paths"
+            )
+        kwargs.pop("backend")
+        return ComparatorSpherical(items, **kwargs)
     all_anndata = all(_is_anndata(x) for x in items)
     all_spatialdata = all(_is_spatialdata(x) for x in items)
     if all_anndata:

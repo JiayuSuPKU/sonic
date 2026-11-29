@@ -253,8 +253,8 @@ def _resolve_covariance(covariance, *, statistic="log_l2", null="plugin"):
     """Validate the covariance option and select the plug-in L2 estimator."""
     if covariance not in (None, "pooled", "per_gene"):
         raise ValueError("covariance must be None, 'pooled', or 'per_gene'.")
-    if covariance is not None and (statistic != "log_l2" or null != "plugin"):
-        raise ValueError("covariance is only supported with statistic='log_l2', null='plugin'.")
+    if covariance is not None and (statistic not in ("log_l2", "l2") or null != "plugin"):
+        raise ValueError("covariance is only supported with an L2 statistic and null='plugin'.")
     return "per_gene" if covariance is None else covariance
 
 

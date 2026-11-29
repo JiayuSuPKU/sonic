@@ -332,8 +332,7 @@ The three bands are in cycles/µm. For each gene the transform subtracts its
 fraction among all transcripts at the observed sites. ``profile.power`` has
 axes (gene, band, angular degree). It sums power over modes within a degree
 and averages over frequency within a band. ``profile.radial`` retains the
-sign of the degree-zero coefficient. ``profile.null_power`` gives the expected
-power under fixed counts as a separate diagnostic. Check ``profile.valid`` for
+sign of the degree-zero coefficient. Check ``profile.valid`` for
 labels with enough transcripts of both classes (default 20 each). For 3D,
 supply XYZ positions, an XYZ centroid and ``dimension=3``. The standalone
 transform defaults to 2D and direct evaluation. It also supports ``backend="nufft3"``.
@@ -419,8 +418,8 @@ Use :class:`~sonic.ComparatorSpherical` to test whether a gene's localization
 differs between groups. Each eligible cell contributes equally to its unit's
 mean spectrum. DF compares log power across radial frequencies and angular
 orders. DF-norm compares each bin's share of total power.
-When gene counts differ between groups, compare observed power in ``spectra_``
-with the sampling baseline in ``null_spectra_``.
+Use ``cmp.get_spectra()`` to retrieve fitted spectra. To inspect observed power
+alongside its random-label expectation, use ``cmp.iter_profiles()``.
 
 To compare two cell types across donors, the cell table needs a donor ID
 and a cell-type label for each cell. The example uses ``donor_id`` and
@@ -439,6 +438,11 @@ and a cell-type label for each cell. The example uses ``donor_id`` and
    )
    print(result[["Feature", "n_pairs", "Best_bin", "P_adj"]])
 
+Each eligible cell has equal weight by default. To give more weight to cells
+with more molecules of both the gene and its background, pass
+``cell_weighting="effective_molecules"`` to ``compute_spectra()``.
+The weight is :math:`k(N-k)/N` for gene count :math:`k` and cell depth :math:`N`.
+
 For each gene, ``n_pairs`` counts donors with enough contributing cells of
 both types. ``Best_bin`` indexes the radial band and angular order in
 ``cmp.bin_index_``. A positive ``Estimate_per_bin`` means a higher mean log
@@ -450,3 +454,10 @@ For a two-condition study with different donors in each condition, fit with
 labels to ``test_diff_freq()`` with ``paired=False``. If each donor supplies
 both conditions, use ``paired=True``. On a single slide, a tissue-region ID
 can serve as the unit for a paired cell-type comparison within that slide.
+
+In ``get_spectra()`` and ``test_diff_freq()``, use ``representation="excess"`` to subtract the random-label expectation,
+or ``"noise_corrected"`` to subtract the estimated sampling noise of the gene
+and background separately. Noise correction needs at least two molecules in
+each group within a contributing cell. Both estimates can be negative.
+DF compares them in linear power units with ``statistic="l2"`` (default) or
+``"t_cauchy"``. Shape normalization requires observed power.

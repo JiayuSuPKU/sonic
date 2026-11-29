@@ -115,7 +115,8 @@ class TestInputsAndGeometry:
             ComparatorSpherical.from_cell_spectra([], transform=None)
 
     @pytest.mark.parametrize("backed", [False, True], ids=["memory-settings", "zarr-transform"])
-    def test_transcript_factory_keeps_all_background(self, backed, tmp_path):
+    @pytest.mark.parametrize("cell_weighting", ["equal", "effective_molecules"])
+    def test_transcript_factory_keeps_all_background(self, backed, cell_weighting, tmp_path):
         from anndata import AnnData
         from spatialdata import SpatialData
         from spatialdata.models import PointsModel
@@ -143,7 +144,8 @@ class TestInputsAndGeometry:
         options = {"transform": t} if backed else {"transform_backend": "direct", **settings}
         cmp = Comparator(
             [source], backend="spherical", gene_names=["g"], **options
-        ).compute_spectra(unit_key="unit", n_jobs=2 if backed else 1)
+        ).compute_spectra(unit_key="unit", n_jobs=2 if backed else 1, cell_weighting=cell_weighting)
+        assert cmp.cell_weighting_ == cell_weighting
         assert isinstance(cmp, ComparatorSpherical)
         manual = t.transform(
             frame.loc[[0, 2], ["x", "y"]].values,
@@ -256,6 +258,8 @@ class TestProfileAggregation:
             "n_cells",
             "power_sum",
             "null_power_sum",
+            "noise_corrected_n_cells",
+            "noise_corrected_power_sum",
         ]
         assert table.num_rows == 16 and table["n_cells"].to_numpy().sum() == len(records)
         assert table["unit_labels"][0].as_py() == {"unit": 0, "state": "B"}
@@ -265,6 +269,189 @@ class TestProfileAggregation:
         assert meta["band_edges"] == [0, 0.1, 0.3]
         assert "count_breaks" not in meta and "depth_breaks" not in meta
         assert cmp.profile_index_["state"].tolist() == ["B", "A"] * 8
+
+    @pytest.mark.parametrize("dimension", [2, 3])
+    def test_effective_molecule_means_and_additive_export(self, dimension, tmp_path):
+        model, records = _make_cell_spectra(dimension)
+        cmp = ComparatorSpherical.from_cell_spectra(records[:6], transform=model)
+        options = {"unit_key": "unit", "cell_weighting": "effective_molecules"}
+        cmp.compute_spectra(**options)
+        weights, scaled = [], []
+        for cell, _ in records[:6]:
+            k, n = int(cell.counts[0]), cell.n_molecules
+            weights.append(1 / (1 / k + 1 / (n - k)))
+            p = k / n
+            scaled.append(
+                np.stack(
+                    [
+                        cell.power.ravel(),
+                        cell.null_power.ravel(),
+                        cell.noise_corrected_power.ravel(),
+                    ]
+                )
+                / (p * (1 - p)) ** 2
+            )
+        means = np.average(scaled, axis=0, weights=weights)
+        np.testing.assert_allclose(cmp.spectra_[0, 0], means[0])
+        np.testing.assert_allclose(cmp.null_spectra_[0, 0], means[1])
+        np.testing.assert_allclose(
+            cmp.get_spectra(representation="noise_corrected")[0, 0], means[2]
+        )
+        assert cmp.cell_weighting_ == "effective_molecules"
+        assert cmp.cell_counts_[0, 0] == 6
+        cmp.compute_spectra(**options, groupby="state", min_cells=4)
+        assert not cmp.presence_.any()
+        out = tmp_path / "weighted.parquet"
+        cmp.write_summaries(out)
+        table = pq.read_table(out)
+        metadata = json.loads(table.schema.metadata[b"sonic.spherical"])
+        assert metadata["cell_weighting"] == options["cell_weighting"]
+        assert metadata["min_cells"] == 4
+        rows = table.to_pandas()
+        assert rows.n_cells.sum() == 6
+        np.testing.assert_allclose(rows.weight_sum.sum(), sum(weights))
+        np.testing.assert_allclose(rows.weight_sq_sum.sum(), np.dot(weights, weights))
+        np.testing.assert_allclose(rows.noise_corrected_weight_sum, rows.weight_sum)
+        np.testing.assert_allclose(rows.noise_corrected_weight_sq_sum, rows.weight_sq_sum)
+        for name, denom, target in zip(
+            [
+                "weighted_power_sum",
+                "weighted_null_power_sum",
+                "weighted_noise_corrected_power_sum",
+            ],
+            ["weight_sum", "weight_sum", "noise_corrected_weight_sum"],
+            means,
+            strict=True,
+        ):
+            np.testing.assert_allclose(np.stack(rows[name]).sum(axis=0) / rows[denom].sum(), target)
+        with pytest.raises(ValueError, match="cell_weighting"):
+            cmp.compute_spectra(unit_key="unit", cell_weighting="depth")
+
+    @pytest.mark.parametrize("dimension", [2, 3])
+    @pytest.mark.parametrize("backend", ["direct", "nufft3"])
+    def test_noise_corrected_matches_distinct_molecule_products(self, dimension, backend):
+        from sonic.spherical.basis import iter_basis_orders
+
+        xyz = np.random.default_rng(32).normal(size=(9, dimension))
+        xyz[1] = xyz[0]  # Two different molecules can occupy the same site.
+        labels = np.array(["a"] * 3 + ["b"] * 2 + ["c"] * 3 + ["s"])
+        model = SphericalTransform(
+            [0, 0.08, 0.23],
+            dimension=dimension,
+            max_order=2,
+            backend=backend,
+            min_label_count=1,
+            feature_batch_size=1,
+            chunk_size=2,
+        )
+        spec = model.transform(
+            xyz,
+            labels,
+            features=["s", "b", "a", "x"],
+            cell_id=1,
+            origin=np.zeros(dimension),
+            origin_kind="nuclear",
+        )
+        cmp = ComparatorSpherical.from_cell_spectra(
+            [(spec, {"unit": 0})], gene_names=spec.feature_names, transform=model
+        ).compute_spectra(unit_key="unit")
+        corrected = cmp.get_spectra(representation="noise_corrected")[0]
+        assert np.isnan(corrected[[0, 3]]).all()
+        for degree, basis, _ in iter_basis_orders(xyz, model.frequencies, max_order=2):
+            # The diagonal indexes molecules, not distinct spatial sites.
+            gram = np.einsum("ifm,jfm->ijf", basis, basis.conj()).real
+            for row, gene in [(1, "b"), (2, "a")]:
+                target = labels == gene
+                gg = target[:, None] & target[None, :]
+                bb = ~target[:, None] & ~target[None, :]
+                np.fill_diagonal(gg, False)
+                np.fill_diagonal(bb, False)
+                cross = target[:, None] & ~target[None, :]
+                expected = gram[gg].mean(0) + gram[bb].mean(0) - 2 * gram[cross].mean(0)
+                np.testing.assert_allclose(
+                    corrected[row, degree::3], model._band_mean(expected), atol=1e-9, rtol=2e-6
+                )
+
+    @pytest.mark.parametrize("weighting", ["equal", "effective_molecules"])
+    def test_signed_support_regroup_and_zero_power(self, weighting, tmp_path):
+        model = SphericalTransform([0, 0.2], min_label_count=1, max_order=1)
+        records = []
+        labels = ["g", "b"]
+        positions = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 0.0], [1.0, 0.0]])
+        for cid, k in enumerate([1, 2, 2, 1]):
+            xy = positions.copy()
+            if cid == 2:
+                xy *= 2
+            spectrum = model.transform(
+                xy,
+                [labels[0]] * k + [labels[1]] * (4 - k),
+                features=["g"],
+                origin=[0, 0],
+                origin_kind="nuclear",
+                cell_id=cid,
+            )
+            if k == 1:
+                assert np.isnan(spectrum.noise_corrected_power).all()
+                assert np.isfinite(spectrum.null_power).all()
+            records.append((spectrum, {"unit": 0, "half": cid // 2, "id": cid}))
+        cmp = ComparatorSpherical.from_cell_spectra(records, transform=model)
+        options = {"unit_key": "unit", "cell_weighting": weighting}
+        with pytest.raises(RuntimeError, match="compute_spectra"):
+            cmp.get_spectra()
+        cmp.compute_spectra(**options)
+        assert cmp.get_spectra() is cmp.spectra_
+        np.testing.assert_allclose(
+            cmp.get_spectra(representation="excess"), cmp.spectra_ - cmp.null_spectra_
+        )
+        rep = "noise_corrected"
+        expected = cmp.get_spectra(representation=rep)[0, 0]
+        _, actual, null, count, mask = next(cmp.iter_profiles(representation=rep))
+        np.testing.assert_array_equal(actual[0, 0], expected)
+        assert count.item() == 2 and mask.item() and np.all(null == 0)
+        assert np.all(expected < 0)
+        cmp.compute_spectra(**options, groupby="half", min_cells=2)
+        assert np.isnan(cmp.get_spectra(representation=rep)).all()
+        assert np.all(cmp.cell_counts_ == 2)
+        filename = tmp_path / "sums.parquet"
+        cmp.write_summaries(filename)
+        rows = pq.read_table(filename).to_pandas()
+        denom = "noise_corrected_n_cells" if weighting == "equal" else "noise_corrected_weight_sum"
+        col = ("" if weighting == "equal" else "weighted_") + "noise_corrected_power_sum"
+        assert rows.noise_corrected_n_cells.tolist() == [1, 1]
+        np.testing.assert_allclose(np.stack(rows[col]).sum(0) / rows[denom].sum(), expected)
+        cmp.compute_spectra(**options, groupby="id")
+        _, excess, _, n, valid = next(cmp.iter_profiles(representation="excess"))
+        assert np.all(n == 1) and valid.all() and np.all(excess[1, 0] < 0)
+        _, _, _, n, valid = next(cmp.iter_profiles(representation=rep))
+        assert n.ravel().tolist() == [0, 1, 1, 0]
+        np.testing.assert_array_equal(n.astype(bool), valid)
+        cmp.write_summaries(filename)
+        table = pq.read_table(filename)
+        cutoff = json.loads(table.schema.metadata[b"sonic.spherical"])["min_cells"]
+        np.testing.assert_array_equal(
+            table["noise_corrected_n_cells"].to_numpy() >= cutoff, valid.ravel()
+        )
+        with pytest.raises(ValueError, match="representation"):
+            cmp.get_spectra(representation="signed")
+
+    def test_precomputed_requires_corrected_power_and_uses_row_nulls(self, monkeypatch):
+        model, records = _make_cell_spectra()
+        first, _ = records[0]
+        for bad in (None, first.power[0], first.power.astype(complex)):
+            with pytest.raises(ValueError, match="noise_corrected_power"):
+                replace(first, noise_corrected_power=bad)
+        with pytest.raises(ValueError, match="null_basis_variance"):
+            replace(first, null_basis_variance=first.power)
+
+        def dense_null_requested(cell):
+            pytest.fail("Fit requested a dense per-cell null")
+
+        monkeypatch.setattr(type(first), "null_power", property(dense_null_requested))
+        cmp = ComparatorSpherical.from_cell_spectra(records, transform=model).compute_spectra(
+            unit_key="unit"
+        )
+        assert np.isfinite(cmp.null_spectra_).all()
+        assert np.isfinite(cmp.get_spectra(representation="noise_corrected")).all()
 
     def test_regrouped_and_replicated_cells_preserve_unit_means(self):
         t, records = _make_cell_spectra()
@@ -345,6 +532,47 @@ class TestMemoryBudget:
             500,
             4,
         )
+
+    @pytest.mark.parametrize("representation", ["observed", "excess", "noise_corrected"])
+    def test_profile_means_selects_genes_in_slice_order(self, representation):
+        model, records = _make_cell_spectra()
+        records = [
+            (replace(s, feature_names=("h",)) if i % 2 else s, meta)
+            for i, (s, meta) in enumerate(records)
+        ]
+        cmp = ComparatorSpherical.from_cell_spectra(
+            records, ["g", "absent", "h"], transform=model
+        ).compute_spectra(unit_key="unit")
+        _, *full = next(cmp.iter_profiles(representation=representation))
+        for block in (slice(2, 3), slice(None, None, -1), slice(None, None, 2), slice(5, 8)):
+            result = cmp._sums.means(representation=representation, gene_slice=block)
+            for actual, expected in zip(result, full, strict=True):
+                np.testing.assert_array_equal(actual, expected[:, block])
+
+    def test_signed_retrieval_fits_in_gene_blocks(self):
+        model, records = _make_cell_spectra()
+        panel = ["g"] + [f"absent{i}" for i in range(499)]
+        cmp = ComparatorSpherical.from_cell_spectra(records[:1], panel, transform=model)
+        cmp.compute_spectra(unit_key="unit", memory_budget_bytes="110 KiB")
+        available = cmp._sums._budget - cmp._sums._storage_bytes()
+        for representation in ("excess", "noise_corrected"):
+            with pytest.raises(MemoryError, match="iter_profiles"):
+                cmp.get_spectra(representation=representation)
+            with pytest.raises(MemoryError, match="memory_budget_bytes"):
+                cmp._sums.means(representation=representation)
+            seen = 0
+            previous_bytes = 0
+            for names, power, null, count, mask in cmp.iter_profiles(representation=representation):
+                # The signed null broadcasts one stored float per profile and gene.
+                block_bytes = power.nbytes + null[..., :1].nbytes + count.nbytes + mask.nbytes
+                assert previous_bytes + block_bytes <= available
+                previous_bytes = block_bytes
+                assert names == panel[seen : seen + len(names)]
+                assert len(names) < len(panel) and count.sum() == int(seen == 0)
+                assert np.isfinite(power).all(axis=-1).sum() == mask.sum()
+                assert np.all(null[mask] == 0)
+                seen += len(names)
+            assert seen == len(panel)
 
     def test_profile_memory_guard_and_cached_arrays(self):
         model, records = _make_cell_spectra()
@@ -750,3 +978,207 @@ class TestPairedComparisons:
         assert row.status == "insufficient_support" and np.isnan(row.P_value)
         if include_supported:
             assert table.loc["other", "n_pairs"] == 7 and table.loc["other", "status"] == "ok"
+
+
+class TestSignedComparisons:
+    @pytest.mark.parametrize("representation", ["excess", "noise_corrected"])
+    @pytest.mark.parametrize("glm", [False, True])
+    @pytest.mark.parametrize(
+        "statistic,null", [("l2", "rotation"), ("l2", "plugin"), ("t_cauchy", "analytic")]
+    )
+    def test_matches_shared_linear_inference(self, representation, glm, statistic, null):
+        from sonic.comparators import _inference as inf
+        from sonic.comparators.multisample import _run_t_cauchy_test
+
+        cmp = _fit_comparator()
+        labels = np.repeat([0, 1], 4)
+        _, power, _, counts, presence = next(cmp.iter_profiles(representation=representation))
+        assert (power[:, 0] < 0).any()
+        weights = [1, 2, 3, 4]
+        matrix = np.column_stack([np.ones(8), labels, np.arange(8)])
+        contrast = np.array([0, 1, 0])
+        design = {"design": matrix, "contrast": contrast} if glm else {"groups": labels}
+        engine = {"presence": presence, "log_transform": False, "freq_weights": weights, **design}
+        if statistic == "t_cauchy":
+            stats, pvals, extra = _run_t_cauchy_test(power, **engine)
+        else:
+            stats, pvals, extra, _ = inf._run_l2_test(power, null=null, allow_empty=True, **engine)
+        result = cmp.test_diff_freq(
+            matrix if glm else labels,
+            contrast=contrast if glm else None,
+            representation=representation,
+            statistic=statistic,
+            null=null,
+            freq_weights=weights,
+            covariance="per_gene" if null == "plugin" else None,
+        ).set_index("Feature")
+        np.testing.assert_allclose(result.Statistic, stats)
+        np.testing.assert_allclose(result.P_value, pvals)
+        np.testing.assert_allclose(
+            result.loc["g", "Estimate_per_bin"], extra["Estimate_per_bin"][0]
+        )
+        if not glm:
+            np.testing.assert_allclose(
+                result.loc["g", "Estimate_per_bin"], power[:4, 0].mean(0) - power[4:, 0].mean(0)
+            )
+        assert (
+            result.attrs["representation"] == representation
+            and result.attrs["statistic"] == statistic
+        )
+        assert result.loc["absent", "status"] == "insufficient_support"
+        np.testing.assert_array_equal(
+            result["n_cells" if glm else "n_cells_A"], counts.sum(0) if glm else counts[:4].sum(0)
+        )
+
+    @pytest.mark.parametrize("statistic,null", [("l2", "permutation"), ("t_cauchy", "analytic")])
+    def test_paired_mask_uses_actual_contributors(self, statistic, null):
+        from scipy.stats import ttest_1samp
+
+        model, records = _make_cell_spectra()
+        single = model.transform(
+            np.arange(32).reshape(16, 2),
+            ["g"] + ["b"] * 15,
+            features=["g"],
+            origin=[0, 0],
+            origin_kind="nuclear",
+        )
+        records = [
+            (replace(single, cell_id=s.cell_id) if m["unit"] == 0 and m["state"] == "A" else s, m)
+            for s, m in records
+        ]
+        cmp = ComparatorSpherical.from_cell_spectra(
+            records, ["g"], transform=model
+        ).compute_spectra(unit_key="unit", groupby="state")
+        labels = cmp.profile_index_.state
+        for rep, pairs in [("excess", 8), ("noise_corrected", 7)]:
+            row = cmp.test_diff_freq(
+                labels, representation=rep, paired=True, statistic=statistic, null=null
+            ).iloc[0]
+            assert (row.n_pairs, row.n_cells_A, row.n_cells_B) == (pairs, 3 * pairs, 3 * pairs)
+            power = cmp.get_spectra(representation=rep)[:, 0]
+            diff = power[labels == "A"] - power[labels == "B"]
+            diff = diff[np.isfinite(diff).all(axis=1)]
+            np.testing.assert_allclose(row.Estimate_per_bin, diff.mean(0))
+            if statistic == "l2":
+                signs = np.array(list(itertools.product([-1, 1], repeat=pairs)))
+                norms = np.linalg.norm(signs @ diff, axis=1)
+                tail = np.mean(norms >= np.linalg.norm(diff.sum(0)) * (1 - 1e-12))
+                assert row.P_value == pytest.approx(tail)
+            else:
+                t = ttest_1samp(diff, 0, axis=0)
+                np.testing.assert_allclose(row.T_per_bin, t.statistic)
+                np.testing.assert_allclose(row.P_value_per_bin, t.pvalue)
+
+    @pytest.mark.parametrize("representation", ["excess", "noise_corrected"])
+    @pytest.mark.parametrize("panel", [["g"], ["g", "missing1", "missing2", "missing3"]])
+    def test_signed_contrast_budgets_only_selected_profiles(self, representation, panel):
+        model, cells = _make_cell_spectra()
+        records = [
+            (s, {"tile": m["unit"] // 2, "type": f"{m['state']}{m['unit'] % 2}"}) for s, m in cells
+        ]
+        selected_types = ("A0", "B1")
+
+        def fit(records):
+            return ComparatorSpherical.from_cell_spectra(
+                records, panel, transform=model
+            ).compute_spectra(unit_key="tile", groupby="type")
+
+        cmp = fit(records)
+        reference = fit([(s, m) for s, m in records if m["type"] in selected_types])
+        labels = cmp.profile_index_["type"]
+        selected = labels[labels.isin(selected_types)].iloc[::-1]
+        full_bytes = cmp._sums._mean_bytes_per_gene(representation) * len(panel)
+        cmp._sums._budget = cmp._sums._storage_bytes() + full_bytes * len(selected) // len(labels)
+        options = {"paired": True, "representation": representation}
+        with pytest.raises(MemoryError):
+            cmp.get_spectra(representation=representation)
+        result = cmp.test_diff_freq(selected, **options)
+        expected = reference.test_diff_freq(reference.profile_index_["type"], **options)
+        pd.testing.assert_frame_equal(result, expected)
+        assert result.set_index("Feature").at["g", "n_pairs"] == 4
+
+    @pytest.mark.parametrize("representation", ["excess", "noise_corrected"])
+    def test_full_signed_panel_required_for_df(self, representation):
+        cmp = _fit_comparator()
+        labels = cmp.profile_index_.unit % 2
+        cmp._sums._budget = cmp._sums._storage_bytes() + cmp._sums._mean_bytes_per_gene(
+            representation
+        )
+        with pytest.raises(MemoryError, match="Full signed spectra"):
+            cmp.test_diff_freq(labels, representation=representation)
+        with pytest.raises(MemoryError, match="Full signed spectra"):
+            cmp.get_spectra(representation=representation)
+        with pytest.raises(MemoryError, match="two signed gene profiles"):
+            next(cmp.iter_profiles(representation=representation))
+        assert cmp.test_diff_freq(labels).set_index("Feature").at["g", "status"] == "ok"
+
+    def test_signed_permutations_with_missing_genes_match_shared_engine(self, monkeypatch):
+        from sonic.comparators import _inference as inf
+        from sonic.statistics import apply_bh_correction
+
+        model, records = _make_cell_spectra()
+        names = ["g", "h", "j", "absent"]
+        records = [
+            (replace(s, feature_names=(names[i % 3] if m["unit"] != i % 3 else "g",)), m)
+            for i, (s, m) in enumerate(records)
+        ]
+        cmp = ComparatorSpherical.from_cell_spectra(
+            records, names, transform=model
+        ).compute_spectra(unit_key="unit")
+        groups = cmp.profile_index_.unit.to_numpy() % 2
+        _, power, _, _, presence = next(cmp.iter_profiles(representation="noise_corrected"))
+        opts = {
+            "null": "permutation",
+            "max_exact_permutations": 0,
+            "n_perm": 31,
+            "random_state": 50,
+        }
+        _, pvals, _, _ = inf._run_l2_test(
+            power, groups=groups, presence=presence, log_transform=False, **opts
+        )
+        monkeypatch.setattr(inf, "_COMPARISON_WORKSPACE_BYTES", 1)
+        result = (
+            cmp.test_diff_freq(groups, representation="noise_corrected", **opts)
+            .set_index("Feature")
+            .reindex(names)
+        )
+        np.testing.assert_allclose(result.P_value, pvals)
+        np.testing.assert_allclose(result.P_adj, apply_bh_correction(pvals))
+
+    def test_validate_signed_options_and_default(self):
+        cmp = _fit_comparator()
+        labels = cmp.profile_index_.unit % 2
+        for rep in ("excess", "noise_corrected"):
+            assert cmp.test_diff_freq(labels, representation=rep).attrs["statistic"] == "l2"
+            for opts, message in [
+                ({"normalize_shape": True}, "observed"),
+                ({"statistic": "log_t_cauchy"}, "statistic"),
+                ({"statistic": "t_cauchy", "null": "permutation"}, "analytic"),
+                ({"covariance": "pooled"}, "per-gene"),
+            ]:
+                with pytest.raises(ValueError, match=message):
+                    cmp.test_diff_freq(labels, representation=rep, **opts)
+        with pytest.raises(ValueError, match="representation"):
+            cmp.test_diff_freq(labels, representation="unknown")
+        with pytest.raises(ValueError, match="statistic"):
+            cmp.test_diff_freq(labels, statistic="l2")
+
+    @pytest.mark.parametrize("representation", ["excess", "noise_corrected"])
+    def test_zero_signed_spectrum_keeps_supported_units(self, representation):
+        model = SphericalTransform([0, 0.2], max_order=1, min_label_count=2)
+        cell = model.transform(
+            np.zeros((4, 2)),
+            ["g", "g", "b", "b"],
+            origin=[0, 0],
+            origin_kind="nuclear",
+            features=["g"],
+        )
+        records = [(replace(cell, cell_id=i), {"unit": i}) for i in range(6)]
+        cmp = ComparatorSpherical.from_cell_spectra(records, transform=model).compute_spectra(
+            unit_key="unit"
+        )
+        assert not cmp.presence_.any()
+        row = cmp.test_diff_freq([0, 0, 0, 1, 1, 1], representation=representation).iloc[0]
+        assert row.n_obs_A == row.n_obs_B == 3
+        assert row.Statistic == 0 and row.P_value == 1
+        np.testing.assert_array_equal(row.Estimate_per_bin, np.zeros(2))

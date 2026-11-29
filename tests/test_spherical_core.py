@@ -354,6 +354,23 @@ class TestSphericalTransform:
         assert_allclose(accelerated.power, direct.power, atol=1e-10, rtol=1e-6)
         assert_allclose(accelerated.null_power, direct.null_power, atol=1e-10, rtol=1e-6)
 
+    def test_type3_memory_limited_chunks_and_selected_radial_rows(self):
+        from sonic.spherical.basis import _radial_basis
+
+        data = cell(2, n=4808)
+        data["labels"] = ["a"] * 20 + ["b"] * 12 + ["background"] * 4776
+        options = {"dimension": 2, "max_order": 3, "min_label_count": 5, "backend": "nufft3"}
+        edges = np.linspace(0, 0.3, 7)
+        reference = SphericalTransform(edges, **options).transform(**data, features=["a", "b"])
+        model = SphericalTransform(
+            edges, feature_batch_size=1, memory_budget_bytes="2 MiB", **options
+        )
+        with patch("sonic.spherical.transform._radial_basis", wraps=_radial_basis) as radial:
+            result = model.transform(**data, features=["a", "b"])
+        assert sum(len(call.args[0]) for call in radial.call_args_list) == len(data["labels"]) + 12
+        for field in ("power", "null_power", "noise_corrected_power"):
+            assert_allclose(getattr(result, field), getattr(reference, field), atol=1e-12)
+
     @pytest.mark.parametrize("dimension", [2, 3])
     def test_translation_rotation_origin_and_gram(self, dimension):
         data = cell(dimension)
@@ -391,6 +408,20 @@ class TestSphericalTransform:
             result = model.transform(**{**data, "labels": labels}, features=["a"])
             powers.append(result.power)
         assert_allclose(np.mean(powers, axis=0), result.null_power, atol=3e-17, rtol=1e-12)
+        # Same positions, different counts, including an unobserved requested gene.
+        result = model.transform(
+            **{**data, "labels": list("abbccc")}, features=["c", "a", "missing", "b"]
+        )
+        p = np.array([3, 1, 0, 2]) / 6
+        ratios = p * (1 - p) / ((2 / 6) * (1 - 2 / 6))
+        ratios[2] = np.nan
+        reference = ratios[:, None, None] * np.mean(powers, axis=0)
+        assert_allclose(result.null_power, reference, atol=3e-17, rtol=1e-12)
+        for rows in [1, slice(None, None, -1), [3, 0, 2], result.valid, []]:
+            assert_allclose(result.null_power_for(rows), reference[rows], atol=3e-17, rtol=1e-12)
+        assert result.null_basis_variance.shape == result.power.shape[1:]
+        assert result.null_basis_variance.nbytes * len(p) == result.power.nbytes
+        assert "null_power" not in vars(result)
 
     def test_complementary_labels_have_identical_power_opposite_coefficients(self):
         data = cell(2)
@@ -407,6 +438,22 @@ class TestSphericalTransform:
         )
         assert not empty.valid.any()
         assert np.isnan(empty.power).all()
+        for size in (0, 1):
+            for features in ([], ["a"]):
+                record = model.transform(
+                    np.zeros((size, 2)),
+                    ["a"] * size,
+                    origin=[0, 0],
+                    origin_kind="cell",
+                    features=features,
+                )
+                assert (
+                    record.noise_corrected_power.shape
+                    == record.null_power.shape
+                    == record.power.shape
+                )
+                assert np.isnan(record.noise_corrected_power).all()
+                assert np.isnan(record.null_power).all()
         result = model.transform(np.ones((8, 2)), ["a"] * 8, origin=[0, 0], origin_kind="cell")
         assert not result.valid.any()
         result = model.transform(np.ones((8, 2)), ["a", "b"] * 4, origin=[0, 0], origin_kind="cell")

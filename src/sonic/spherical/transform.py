@@ -33,6 +33,10 @@ from sonic.utils import _as_label_vector, _parse_memory_budget, _require_integer
 class CellSpectrum:
     """Store the spectrum of one cell. Use ``feature_names`` to align results across cells.
 
+    Read ``power`` for observed power. Use ``power - null_power`` for excess power.
+    Read ``noise_corrected_power`` for power corrected for finite sampling.
+    All three use the per-cell scale defined in :class:`SphericalTransform`.
+
     Attributes
     ----------
     cell_id : object or None
@@ -54,10 +58,18 @@ class CellSpectrum:
         Measured power with shape (features, frequency bands, angular degrees).
         At each frequency, sum the squared coefficient magnitudes for one degree.
         Then average this sum over the band. Degree zero measures radial variation.
+    null_basis_variance : numpy.ndarray
+        Population variance of the basis across molecule positions, summed over
+        modes and averaged within each band. Shape is (bands, angular degrees).
+        It contains NaN when no requested feature is eligible.
     null_power : numpy.ndarray
-        Analytically expected power with the same shape and scale as power. The null model assigns
-        labels at random to the observed positions and keeps the label counts fixed.
-        The transform reports this expectation separately from the measured power.
+        Expected power under random labeling at fixed counts. Accessing this
+        property allocates an array with the same shape and scale as ``power``.
+        Use ``null_power_for`` to obtain selected rows.
+    noise_corrected_power : numpy.ndarray
+        Signed power after subtracting the estimated sampling variance of the gene
+        and background means, on the same scale as ``power``. Rows need two molecules
+        on each side and must pass ``valid``. Other rows contain NaN.
     radial : numpy.ndarray
         Signed, real coefficient for degree zero, averaged over each band.
         Shape is (features, frequency bands). Computing power removes the sign.
@@ -88,12 +100,53 @@ class CellSpectrum:
     n_molecules: int
     valid: np.ndarray
     power: np.ndarray
-    null_power: np.ndarray
+    null_basis_variance: np.ndarray
+    noise_corrected_power: np.ndarray
     radial: np.ndarray
     coefficients: np.ndarray | None
     frequencies: np.ndarray
     orders: np.ndarray
     metadata: dict
+
+    def __post_init__(self):
+        if not isinstance(self.noise_corrected_power, np.ndarray) or (
+            self.noise_corrected_power.shape != self.power.shape
+            or self.noise_corrected_power.dtype.kind not in "fiu"
+        ):
+            raise ValueError("noise_corrected_power must be a real array with the shape of power")
+        if not isinstance(self.null_basis_variance, np.ndarray) or (
+            self.null_basis_variance.shape != self.power.shape[1:]
+            or self.null_basis_variance.dtype.kind not in "fiu"
+        ):
+            raise ValueError(
+                "null_basis_variance must be a real array with shape (bands, angular degrees)"
+            )
+
+    @property
+    def null_power(self):
+        """Return the fixed-count expected power for every requested feature."""
+        return self.null_power_for(slice(None))
+
+    def null_power_for(self, rows):
+        """Compute expected power for selected feature rows.
+
+        Parameters
+        ----------
+        rows : int, slice, or array-like
+            Positions in ``feature_names``, or a Boolean mask over those positions.
+
+        Returns
+        -------
+        numpy.ndarray
+            Expected power with trailing axes (band, angular degree). One integer
+            selects a single profile. Ineligible rows contain NaN.
+        """
+        counts = np.asarray(self.counts)[rows]
+        if self.n_molecules < 2:
+            return np.full((*np.shape(counts), *self.null_basis_variance.shape), np.nan)
+        p = counts / self.n_molecules
+        scale = np.where(np.asarray(self.valid)[rows], p * (1 - p) / (self.n_molecules - 1), np.nan)
+        return scale[..., None, None] * self.null_basis_variance
 
     def angular_gram(self):
         """Compare coefficient patterns at pairs of frequencies within each angular degree.
@@ -127,7 +180,7 @@ class CellSpectrum:
 
 
 class SphericalTransform:
-    """Measure the spatial pattern of each feature around a cell or nuclear origin.
+    r"""Measure the spatial pattern of each feature around a cell or nuclear origin.
 
     Parameters
     ----------
@@ -173,24 +226,54 @@ class SphericalTransform:
 
     Notes
     -----
-    For each feature, let p be its fraction of the N input transcripts. Give a
-    transcript weight 1 - p if it carries the feature. Give it weight -p otherwise.
-    Multiply each weight by the basis value at that position. Sum these products
-    and divide by N to obtain one coefficient at each frequency and mode.
+    Consider one frequency and one angular mode. Let :math:`\phi_i` be the
+    complex basis value at molecule :math:`i`, relative to the chosen origin.
+    The gene has :math:`k` molecules (group :math:`G`). The other :math:`h`
+    molecules form the background (group :math:`H`). Set :math:`N=k+h`,
+    :math:`p=k/N`, and :math:`d=p(1-p)`.
 
-    The direct method and the type-3 NUFFT use the same basis convention.
-    In 2D, the basis is J_m(2*pi*f*r) exp(-i*m*theta). In 3D, it is
-    j_l(2*pi*f*r) sqrt(4*pi) conj(Y_lm).
+    **Observed power** measures how far apart the two group means are for this
+    mode. Set :math:`y_i=1` for a gene molecule and :math:`y_i=0` otherwise.
+    The centered coefficient and its power are
 
-    Real transcript weights give conjugate symmetry. Compute modes with m >= 0.
-    When summing squared magnitudes for power, count each positive mode twice
-    and each zero mode once. Average power within each band with uniform weight
-    per unit of frequency. Reconstruct the negative modes when storing coefficients.
+    .. math::
 
-    The fixed-count null keeps the molecule positions and label counts fixed.
-    For each mode, expected power is p(1-p)/(N-1) times the variance of its basis
-    values across positions, with divisor N. Sum over modes and average over the
-    band to obtain the expected power for each degree.
+        a = \frac{1}{N}\sum_{i=1}^{N}(y_i-p)\phi_i
+          = d(\bar\phi_G-\bar\phi_H), \qquad P_{\rm obs}=|a|^2 .
+
+    **Excess power** is the difference between observed power and its random-label mean.
+    Keep the positions fixed and assign the :math:`k` gene labels at random.
+    Let :math:`\bar\phi` be the mean over all positions. Their variance
+    :math:`V` gives the exact expected power :math:`P_0` under random labeling.
+
+    .. math::
+
+        V = \frac{1}{N}\sum_{i=1}^{N}|\phi_i-\bar\phi|^2, \qquad
+        P_0 = \frac{d}{N-1}V, \qquad P_{\rm excess}=P_{\rm obs}-P_0 .
+
+    **Noise-corrected power** subtracts the sampling variance of each group
+    mean. Use the sample variance within each group. For the gene,
+    :math:`s_G^2=\sum_{i\in G}|\phi_i-\bar\phi_G|^2/(k-1)`. Use :math:`h-1`
+    as the divisor for the background variance :math:`s_H^2`.
+
+    .. math::
+
+        P_{\rm corrected} = P_{\rm obs}
+        - d^2\left(\frac{s_G^2}{k}+\frac{s_H^2}{h}\right).
+
+    Each group needs at least two molecules for this correction. With independent
+    draws from the two groups, it estimates :math:`d^2` times the squared distance
+    between their population means. Both signed estimates have mean zero under
+    random labeling. Either can be negative in one cell.
+
+    For each estimate, sum over the signed modes of one angular degree. Then
+    average over the frequency band with uniform weight per unit of frequency.
+    Degree zero measures radial variation. Higher degrees also measure angular
+    variation. Real labels give conjugate symmetry. Both backends compute the
+    nonnegative modes and count each positive mode twice in the power sum.
+    They restore the negative modes when saving coefficients.
+    They use :math:`J_m(2\pi f r)e^{-im\theta}` in 2D and
+    :math:`j_\ell(2\pi f r)\sqrt{4\pi}\,\overline{Y_{\ell m}}` in 3D.
     """
 
     def __init__(
@@ -246,8 +329,23 @@ class SphericalTransform:
         one mean per band. All other axes keep their order.
         """
         return np.sum(
-            values.reshape(*values.shape[:-1], -1, self.quadrature_order) * self._weights, axis=-1
+            values.reshape(*values.shape[:-1], len(self.band_edges) - 1, self.quadrature_order)
+            * self._weights,
+            axis=-1,
         )
+
+    def _add_diagonal(self, factor, degree, selected, keep, feature_diagonals, pooled_diagonal):
+        """Accumulate squared basis values for one angular degree in place.
+
+        Add band means to each selected feature's totals. If requested, also sum
+        over all molecules at each frequency for the pooled total.
+        """
+        # Summing squared angular modes gives their multiplicity in both 2D and 3D.
+        diagonal = np.count_nonzero(self.orders == degree) * np.square(factor)
+        if selected.size:
+            np.add.at(feature_diagonals[:, degree], selected, self._band_mean(diagonal[keep]))
+        if pooled_diagonal is not None:
+            pooled_diagonal[degree] += diagonal.sum(axis=0)
 
     def _direct_coefficients(
         self, points, codes, features, compute_background_moments, budget_bytes
@@ -269,27 +367,38 @@ class SphericalTransform:
         feature_sums = np.zeros((len(features), n_frequencies, n_modes), dtype=complex)
         basis_sum = np.zeros((n_frequencies, n_modes), dtype=complex)
         sum_squared_basis = np.zeros((self.max_order + 1, n_frequencies))
+        feature_diagonals = np.zeros((len(features), self.max_order + 1, len(self.band_edges) - 1))
         lookup = np.full(int(codes.max(initial=-1)) + 1, -1, dtype=int)
         lookup[features] = np.arange(len(features))
         # Evaluate the basis in blocks of molecules to limit memory use.
         for start in range(0, n_molecules, block_size):
             block = points[start : start + block_size]
+            selected = lookup[codes[start : start + block_size]]
+            keep = selected >= 0
+            selected = selected[keep]
             values = np.empty((len(block), n_frequencies, n_modes), dtype=complex)
             for degree, basis, radial in iter_basis_orders(
                 block, self.frequencies, max_order=self.max_order, nonnegative_only=True
             ):
                 mask = self._compact_degrees == degree
                 values[:, :, mask] = basis
-                if compute_background_moments:
-                    sum_squared_basis[degree] += self._mode_weights[mask].sum() * np.sum(
-                        radial**2, axis=0
-                    )
+                self._add_diagonal(
+                    radial,
+                    degree,
+                    selected,
+                    keep,
+                    feature_diagonals,
+                    sum_squared_basis if compute_background_moments else None,
+                )
             if compute_background_moments:
                 basis_sum += values.sum(axis=0)
-            selected = lookup[codes[start : start + block_size]]
-            keep = selected >= 0
-            np.add.at(feature_sums, selected[keep], values[keep])
-        return feature_sums / n_molecules, basis_sum / n_molecules, sum_squared_basis / n_molecules
+            np.add.at(feature_sums, selected, values[keep])
+        return (
+            feature_sums / n_molecules,
+            basis_sum / n_molecules,
+            sum_squared_basis / n_molecules,
+            feature_diagonals,
+        )
 
     def _angular_grid(self, resolution, budget_bytes):
         """Build the frequency targets and angular projection for the type-3 NUFFT.
@@ -383,24 +492,63 @@ class SphericalTransform:
         # The m = 0 coefficient of a real label field is real at every degree.
         zero_modes = self._mode_weights == 1
         current[..., zero_modes] = current[..., zero_modes].real
-        mean_squared_basis = np.zeros((self.max_order + 1, n_frequencies))
-        if compute_background_moments:
-            for start in range(0, n_molecules, self.chunk_size):
-                radial = _radial_basis(
-                    2 * np.pi * radius[start : start + self.chunk_size, None] * self.frequencies,
-                    self.dimension,
-                    self.max_order,
+        feature_means = current[1:] if compute_background_moments else current
+        pooled_mean = current[0] if compute_background_moments else None
+        del values, weights, previous, projection, targets
+        sum_squared_basis = np.zeros((self.max_order + 1, n_frequencies))
+        feature_diagonals = np.zeros((len(features), self.max_order + 1, len(self.band_edges) - 1))
+        lookup = np.full(int(codes.max()) + 1, -1, dtype=int)
+        lookup[features] = np.arange(len(features))
+        block_size = min(
+            self.chunk_size, max(1, budget_bytes // (64 * n_frequencies * (self.max_order + 1)))
+        )
+        for start in range(0, n_molecules, block_size):
+            selected = lookup[codes[start : start + block_size]]
+            keep = selected >= 0
+            selected = selected[keep]
+            block_radius = radius[start : start + block_size]
+            if not compute_background_moments:
+                # The first batch already summed the background over every molecule.
+                if not selected.size:
+                    continue
+                block_radius = block_radius[keep]
+                keep = slice(None)
+            radial = _radial_basis(
+                2 * np.pi * block_radius[:, None] * self.frequencies,
+                self.dimension,
+                self.max_order,
+            )
+            for degree, factor in enumerate(radial):
+                self._add_diagonal(
+                    factor,
+                    degree,
+                    selected,
+                    keep,
+                    feature_diagonals,
+                    sum_squared_basis if compute_background_moments else None,
                 )
-                for degree in range(self.max_order + 1):
-                    mean_squared_basis[degree] += (
-                        (self.orders == degree).sum()
-                        * np.sum(radial[degree] ** 2, axis=0)
-                        / n_molecules
-                    )
-        return (
-            current[1:] if compute_background_moments else current,
-            current[0] if compute_background_moments else None,
-            mean_squared_basis,
+        return feature_means, pooled_mean, sum_squared_basis / n_molecules, feature_diagonals
+
+    def _sampling_noise(
+        self, counts, total, feature_means, pooled_mean, diagonal, pooled_second, weights
+    ):
+        """Estimate the sampling variance of the gene-minus-background mean in each band.
+
+        Both backends divide the input sums by total cell depth. Recover each
+        group's mean before computing its variance. Each group contributes its
+        sample variance divided by its molecule count.
+        The caller multiplies the result by ``(p * (1 - p))**2`` to put it on
+        the same scale as observed power.
+        """
+        k = counts[:, None]
+        h = total - k
+
+        def group_noise(size, group_mean, group_diagonal):
+            norm = self._band_mean(np.abs(group_mean) ** 2 @ weights) * (total / size) ** 2
+            return np.maximum(group_diagonal / size - norm, 0) / (size - 1)
+
+        return group_noise(k, feature_means, diagonal) + group_noise(
+            h, pooled_mean - feature_means, total * self._band_mean(pooled_second) - diagonal
         )
 
     def transform(  # noqa: C901 — input validation and backend dispatch
@@ -506,8 +654,9 @@ class SphericalTransform:
             len(self.band_edges) - 1,
         )
         # Reserve space for the results before choosing how many features to process at once.
-        output_bytes = len(names) * (
-            16 * n_bands * (self.max_order + 1)
+        bins = n_bands * (self.max_order + 1)
+        output_bytes = 8 * bins + len(names) * (
+            16 * bins
             + 8 * n_bands
             + (16 * n_frequencies * len(self.orders) if keep_coefficients else 0)
         )
@@ -518,7 +667,8 @@ class SphericalTransform:
                 "select fewer features or increase the budget."
             )
         power = np.full((len(names), n_bands, self.max_order + 1), np.nan)
-        expected_power = np.full_like(power, np.nan)
+        null_basis_variance = np.full(power.shape[1:], np.nan)
+        noise_corrected_power = np.full_like(power, np.nan)
         signed_radial = np.full((len(names), n_bands), np.nan)
         coefficients = (
             np.full((len(names), n_frequencies, len(self.orders)), np.nan + 0j)
@@ -530,10 +680,11 @@ class SphericalTransform:
         batch_size = min(
             self.feature_batch_size,
             max(
-                1, int(workspace_bytes // (64 * n_frequencies * n_modes + 32 * max(n_molecules, 1)))
+                1, int(workspace_bytes // (96 * n_frequencies * n_modes + 32 * max(n_molecules, 1)))
             ),
         )
         basis_mean, mean_squared_basis = None, None
+        backend_budget = workspace_bytes // 2
         # Allow space for FINUFFT and for the first refinement of its angular grid.
         if self.backend == "nufft3" and len(eligible_rows):
             resolution = max(
@@ -549,7 +700,7 @@ class SphericalTransform:
             angular_nodes = 2 * resolution if self.dimension == 2 else 8 * resolution**2
             native = 64 * float(np.prod(8 * np.ptp(points, axis=0) * self.frequencies.max() + 32))
             available = (
-                workspace_bytes / 2
+                backend_budget
                 - native
                 - 64 * n_frequencies * angular_nodes
                 - 32 * angular_nodes * n_modes
@@ -564,18 +715,24 @@ class SphericalTransform:
                 feature_rows = eligible_rows[start : start + batch_size]
                 # All genes share the same positions, so compute their background moments once per cell.
                 first_batch = start == 0
-                feature_means, batch_basis_mean, batch_mean_squared_basis = method(
+                feature_means, batch_basis_mean, batch_mean_squared_basis, diagonals = method(
                     points,
                     codes,
                     feature_codes[feature_rows],
                     compute_background_moments=first_batch,
-                    budget_bytes=workspace_bytes / 2,
+                    budget_bytes=backend_budget,
                 )
                 if first_batch:
                     basis_mean, mean_squared_basis = batch_basis_mean, batch_mean_squared_basis
                 # Subtract the mean coefficient expected from the feature's share of all transcripts.
                 prevalence = counts[feature_rows] / n_molecules
                 centred = feature_means - prevalence[:, None, None] * basis_mean
+                copies = counts[feature_rows]
+                can_correct = (copies >= 2) & (n_molecules - copies >= 2)
+                corrected_rows = feature_rows[can_correct]
+                power_scale = (prevalence[can_correct] * (1 - prevalence[can_correct]))[
+                    :, None
+                ] ** 2
                 # Keep the sign of the degree-zero coefficient before computing power.
                 signed_radial[feature_rows] = self._band_mean(centred[:, :, 0].real)
                 for degree in range(self.max_order + 1):
@@ -593,15 +750,26 @@ class SphericalTransform:
                     power[feature_rows, :, degree] = self._band_mean(
                         (np.abs(degree_coefficients) ** 2) @ weights
                     )
-                    # Use the variation across observed positions to compute expected power
-                    # when labels are random and their counts stay fixed.
-                    basis_variance = np.maximum(
-                        mean_squared_basis[degree] - (np.abs(basis_mean[:, mask]) ** 2) @ weights,
-                        0,
-                    )
-                    expected_power[feature_rows, :, degree] = (
-                        prevalence * (1 - prevalence) / (n_molecules - 1)
-                    )[:, None] * self._band_mean(basis_variance)
+                    if corrected_rows.size:
+                        noise = self._sampling_noise(
+                            copies[can_correct],
+                            n_molecules,
+                            feature_means[:, :, mask][can_correct],
+                            basis_mean[:, mask],
+                            diagonals[can_correct, degree],
+                            mean_squared_basis[degree],
+                            weights,
+                        )
+                        noise_corrected_power[corrected_rows, :, degree] = (
+                            power[corrected_rows, :, degree] - power_scale * noise
+                        )
+                    if first_batch:
+                        variance = np.maximum(
+                            mean_squared_basis[degree]
+                            - (np.abs(basis_mean[:, mask]) ** 2) @ weights,
+                            0,
+                        )
+                        null_basis_variance[:, degree] = self._band_mean(variance)
         return CellSpectrum(
             cell_id=cell_id,
             feature_names=tuple(names),
@@ -609,7 +777,8 @@ class SphericalTransform:
             n_molecules=n_molecules,
             valid=valid,
             power=power,
-            null_power=expected_power,
+            null_basis_variance=null_basis_variance,
+            noise_corrected_power=noise_corrected_power,
             radial=signed_radial,
             coefficients=coefficients,
             frequencies=self.frequencies.copy(),

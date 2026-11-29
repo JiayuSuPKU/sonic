@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from copy import copy
+from dataclasses import dataclass
 from functools import partial
 from itertools import islice
 
@@ -88,7 +89,9 @@ def spatial_records(samples, transform, sums, reader, n_jobs, batch_size, budget
     panel = sums.panel
     bands = len(model.band_edges) - 1
     bytes_per_gene = 16 * sums.bins + 8 * bands + 128
-    grid_bytes = model.frequencies.nbytes + model.orders.nbytes + model.band_edges.nbytes
+    grid_bytes = (
+        model.frequencies.nbytes + model.orders.nbytes + model.band_edges.nbytes + 8 * sums.bins
+    )
     panel_bytes = 0 if panel is None else 128 * len(panel)
 
     def estimate(cell):
@@ -98,7 +101,7 @@ def spatial_records(samples, transform, sums, reader, n_jobs, batch_size, budget
         return packed_cell_bytes(cell) + genes * bytes_per_gene + panel_bytes + grid_bytes + 2048
 
     for source, sample in enumerate(samples):
-        retained = sums._storage_bytes(len(sums._sums), sums._n_seen)
+        retained = sums._storage_bytes(n_cells=sums._n_seen)
         if retained >= budget:
             raise MemoryError(
                 "Retained profile sums leave no reader workspace in memory_budget_bytes."
@@ -144,8 +147,27 @@ def spatial_records(samples, transform, sums, reader, n_jobs, batch_size, budget
                         del records
 
 
+@dataclass(slots=True)
+class _PowerSum:
+    """Sum weighted power for one gene in one profile.
+
+    Track the contributing cell count and the sums of weights and squared weights.
+    """
+
+    power: np.ndarray
+    count: int = 0
+    weight: float = 0.0
+    weight_sq: float = 0.0
+
+    def add(self, power, weight):
+        self.power += power * weight
+        self.count += 1
+        self.weight += weight
+        self.weight_sq += weight**2
+
+
 class ProfileSums:
-    """Sum observed and expected power across cells on the same frequency grid.
+    """Sum cell power profiles on a common frequency grid.
 
     Parameters
     ----------
@@ -162,6 +184,10 @@ class ProfileSums:
         gene. With None, each unit has one profile per gene.
     budget : int
         Memory limit in bytes for the estimated size of the profile fit.
+    cell_weighting : {"equal", "effective_molecules"}
+        Weight each eligible cell equally or by the effective molecule count for the gene.
+    min_cells : int
+        Minimum number of contributing cells for a reported mean.
 
     Attributes
     ----------
@@ -185,7 +211,21 @@ class ProfileSums:
         Gene names in output column order. Available after ``collect``.
     """
 
-    def __init__(self, transform, gene_names, unit_key, groupby, budget):
+    def __init__(
+        self,
+        transform,
+        gene_names,
+        unit_key,
+        groupby,
+        budget,
+        *,
+        cell_weighting="equal",
+        min_cells=1,
+    ):
+        if cell_weighting not in ("equal", "effective_molecules"):
+            raise ValueError("cell_weighting must be 'equal' or 'effective_molecules'")
+        self.cell_weighting = cell_weighting
+        self.min_cells = min_cells
         self.transform = transform
         self.keys = [unit_key] if groupby is None else [unit_key, groupby]
         if any(not isinstance(key, str) or not key for key in self.keys) or len(
@@ -201,12 +241,15 @@ class ProfileSums:
         self._power_shape = (len(transform.band_edges) - 1, transform.max_order + 1)
         self.bins = int(np.prod(self._power_shape))
         self._budget = budget
-        self._sums = {}
+        self._observed_null_sums = {}
+        self._noise_corrected_sums = {}
         self._n_seen = 0
 
-    def _storage_bytes(self, n_sums, n_cells=0):
-        # Two float64 vectors per key, plus estimated Python key/array/container overhead.
-        needed = (16 * self.bins + 512) * n_sums + 16 * self.bins
+    def _storage_bytes(self, n_sums=None, n_cells=0):
+        if n_sums is None:
+            n_sums = len(self._observed_null_sums)
+        # Reserve two ordinary power vectors and a separate sum for noise-corrected power.
+        needed = (24 * self.bins + 976) * n_sums + 24 * self.bins
         needed += 160 * n_cells + 256 * len(self._profile_ids) + 128 * len(self._gene_ids)
         return needed
 
@@ -250,8 +293,6 @@ class ProfileSums:
         if (
             s.power.shape != (n, *self._power_shape)
             or np.iscomplexobj(s.power)
-            or np.iscomplexobj(s.null_power)
-            or s.null_power.shape != s.power.shape
             or counts.shape != (n,)
             or counts.dtype.kind not in "iu"
             or s.n_molecules < 1
@@ -265,11 +306,40 @@ class ProfileSums:
         ):
             raise ValueError("CellSpectrum shapes, labels, counts or eligibility are inconsistent")
 
+    def _add_feature(self, s, i, key, seen):
+        """Scale and weight gene row ``i`` from one cell and add it to its profile.
+
+        Noise-corrected power has its own sum and needs at least two gene and
+        two background molecules in the cell.
+        """
+        k = int(s.counts[i])
+        h = int(s.n_molecules) - k
+        prevalence = k / s.n_molecules
+        pq = prevalence * (1 - prevalence)
+        weight = k * h / s.n_molecules if self.cell_weighting == "effective_molecules" else 1.0
+        value = np.stack((s.power[i], s.null_power_for(i)), dtype=float).reshape(2, -1) / pq**2
+        if not np.isfinite(value).all() or (value < 0).any():
+            raise ValueError("Eligible spectra require finite, nonnegative powers")
+        if key not in self._observed_null_sums:
+            self._check_memory(len(self._observed_null_sums) + 1, n_cells=seen)
+            self._observed_null_sums[key] = _PowerSum(np.zeros_like(value))
+        self._observed_null_sums[key].add(value, weight)
+        if min(k, h) < 2:
+            return
+        corrected = s.noise_corrected_power[i].ravel() / pq**2
+        if not np.isfinite(corrected).all():
+            raise ValueError("Eligible spectra require finite noise-corrected power")
+        if key not in self._noise_corrected_sums:
+            self._noise_corrected_sums[key] = _PowerSum(np.zeros(self.bins))
+        self._noise_corrected_sums[key].add(corrected, weight)
+
     def collect(self, records):
-        """Add each eligible gene's observed and expected power to its profile.
+        """Add each eligible gene's power estimates to its profile.
 
         For each cell, let ``p`` be the fraction of its transcripts assigned to the
-        gene. Divide both powers by ``(p * (1 - p))**2`` before adding them.
+        gene. Divide each power by ``(p * (1 - p))**2`` and apply the same
+        cell weight to each estimate. Noise-corrected power needs two molecules on
+        each side. The effective molecule count is ``k * (1 - p)`` for gene count ``k``.
 
         Parameters
         ----------
@@ -302,74 +372,146 @@ class ProfileSums:
             if any(pd.isna(x) for x in unit):
                 raise ValueError("Missing unit or group annotation")
             idx = self._profile_ids.setdefault(unit, len(self._profile_ids))
-            self._check_memory(len(self._sums), n_cells=len(seen))
+            self._check_memory(len(self._observed_null_sums), n_cells=len(seen))
             for i in np.flatnonzero(s.valid):
                 gene = s.feature_names[i]
                 if self.panel is not None and gene not in self.panel:
                     continue
                 j = self._gene_ids.setdefault(gene, len(self._gene_ids))
-                k = int(s.counts[i])
-                key = (j, idx)
-                if key not in self._sums:
-                    self._check_memory(len(self._sums) + 1, n_cells=len(seen))
-                p = k / s.n_molecules
-                value = np.stack((s.power[i], s.null_power[i]), dtype=float).reshape(2, -1)
-                value /= (p * (1 - p)) ** 2
-                if not np.isfinite(value).all() or (value < 0).any():
-                    raise ValueError("Eligible spectra require finite, nonnegative powers")
-                if key in self._sums:
-                    # Count number of contributing cells
-                    self._sums[key][0] += 1
-                    # Add the scaled powers to the sums
-                    self._sums[key][1] += value
-                else:
-                    self._sums[key] = [1, value]
+                self._add_feature(s, i, (j, idx), len(seen))
         if not self._profile_ids or not self._gene_ids:
             raise ValueError("No units or features available for spectral profiling")
         self._n_seen = 0
         self.index = pd.DataFrame(list(self._profile_ids), columns=self.keys)
         self.names = list(self._gene_ids)
 
-    def means(self, min_cells):
-        """Compute mean power for each profile and gene.
+    def _mean_bytes_per_gene(self, representation, n_profiles=None):
+        if representation not in ("observed", "excess", "noise_corrected"):
+            raise ValueError("representation must be 'observed', 'excess' or 'noise_corrected'")
+        # Power and null power share the same shape. Signed nulls store one scalar per entry.
+        null_bytes = 8 * self.bins if representation == "observed" else 8
+        if n_profiles is None:
+            n_profiles = len(self._profile_ids)
+        return n_profiles * (8 * self.bins + null_bytes + 9)
+
+    def _mean_entries(self, sums, genes, units):
+        # Visit whichever is smaller: the stored entries or the requested block.
+        if len(sums) <= len(units) * len(genes):
+            rows = (
+                None if isinstance(units, range) else {unit: row for row, unit in enumerate(units)}
+            )
+            for (gene, unit), entry in sums.items():
+                if gene in genes:
+                    row = unit if rows is None else rows.get(unit)
+                    if row is not None:
+                        yield row, genes.index(gene), entry
+        else:
+            for column, gene in enumerate(genes):
+                for row, unit in enumerate(units):
+                    entry = sums.get((gene, unit))
+                    if entry is not None:
+                        yield row, column, entry
+
+    def means(self, *, representation="observed", gene_slice=None, profile_positions=None):
+        """Average the selected power estimate for each profile and gene.
 
         Parameters
         ----------
-        min_cells : int
-            Minimum number of contributing cells for a profile and gene.
+        representation : {"observed", "excess", "noise_corrected"}, default "observed"
+            Return observed power, observed minus expected power, or power corrected
+            for sampling noise in the gene and background.
+        gene_slice : slice, optional
+            Select genes by position in the fitted gene order. The default includes all genes.
+        profile_positions : numpy.ndarray, optional
+            Unique fitted row positions to return, in output order. The default includes all rows.
 
         Returns
         -------
-        observed : numpy.ndarray
-            Mean scaled power with axes (profile, gene, frequency feature).
-            Features follow frequency band, then angular order.
-        expected : numpy.ndarray
-            Mean scaled power under random label assignment with fixed gene
-            counts. This array has the same shape as ``observed``.
-        counts : numpy.ndarray
-            Number of contributing cells per profile and gene.
-        available : numpy.ndarray
-            Boolean mask with the same shape as ``counts``. A valid profile has
-            enough cells and positive observed power in at least one feature.
-            Both mean arrays contain NaN for invalid profiles.
+        power : numpy.ndarray
+            Mean power with axes (profile, selected gene, frequency feature).
+        null_power : numpy.ndarray
+            Mean power expected under random labeling for the same entries. The
+            expectation is zero for excess and noise-corrected power.
+        cell_counts : numpy.ndarray
+            Number of cells contributing to each profile and gene for this estimate,
+            including counts below ``min_cells``.
+        presence : numpy.ndarray
+            True where the minimum cell count is met. Observed profiles also need
+            positive power in at least one bin. Both power arrays contain NaN for
+            unsupported entries.
 
         Raises
         ------
+        ValueError
+            If the representation is unknown.
         MemoryError
-            If the estimated storage for the sums and arrays exceeds the budget.
+            If the selected block exceeds the available memory budget.
         """
-        shape = len(self._profile_ids), len(self._gene_ids)
-        # Two power vectors, one int64 count, and one boolean per unit and gene.
-        self._check_memory(len(self._sums), dense_bytes=shape[0] * shape[1] * (16 * self.bins + 9))
-        powers = np.full((2, *shape, self.bins), np.nan)
-        counts = np.zeros(shape, dtype=np.int64)
-        available = np.zeros(shape, dtype=bool)
-        for (gene, unit), (n, value) in self._sums.items():
-            counts[unit, gene] = n
-            if n >= min_cells and value[0].any():
-                available[unit, gene] = True
-                np.divide(value, n, out=powers[:, unit, gene])
-        return powers[0], powers[1], counts, available
+        units = range(len(self._profile_ids)) if profile_positions is None else profile_positions
+        bytes_per_gene = self._mean_bytes_per_gene(representation, len(units))
+        genes = range(len(self._gene_ids))
+        if gene_slice is not None:
+            if not isinstance(gene_slice, slice):
+                raise TypeError("gene_slice must be a slice or None")
+            genes = genes[gene_slice]
+        self._check_memory(len(self._observed_null_sums), dense_bytes=len(genes) * bytes_per_gene)
+        shape = len(units), len(genes)
+        observed = representation == "observed"
+        power = np.full((*shape, self.bins), np.nan)
+        null_power = np.full((*shape, self.bins if observed else 1), np.nan)
+        cell_counts = np.zeros(shape, dtype=np.int64)
+        presence = np.zeros(shape, dtype=bool)
+
+        sums = (
+            self._noise_corrected_sums
+            if representation == "noise_corrected"
+            else self._observed_null_sums
+        )
+        for unit, col, entry in self._mean_entries(sums, genes, units):
+            cell_counts[unit, col] = entry.count
+            if entry.count < self.min_cells or (observed and not entry.power[0].any()):
+                continue
+            presence[unit, col] = True
+            if observed:
+                numerator, expected = entry.power
+                np.divide(expected, entry.weight, out=null_power[unit, col])
+            else:
+                null_power[unit, col, 0] = 0.0
+                numerator = (
+                    entry.power
+                    if representation == "noise_corrected"
+                    else entry.power[0] - entry.power[1]
+                )
+            np.divide(numerator, entry.weight, out=power[unit, col])
+        if not observed:
+            null_power = np.broadcast_to(null_power, power.shape)
+        return power, null_power, cell_counts, presence
+
+    @property
+    def _summary_columns(self):
+        """Return the column names in summary row order.
+
+        ``profile`` indexes the unit and optional group labels. ``gene`` identifies the gene.
+        ``n_cells`` counts contributors to ``power_sum`` and ``null_power_sum``.
+        ``noise_corrected_n_cells`` counts contributors to ``noise_corrected_power_sum``.
+        Each power sum has one value per spectral bin.
+
+        Effective-molecule weighting prefixes the three power sums with ``weighted_``.
+        For observed and null power, ``weight_sum`` and ``weight_sq_sum`` follow ``n_cells``.
+        They sum the weights and the squared weights. The corresponding corrected totals
+        are ``noise_corrected_weight_sum`` and ``noise_corrected_weight_sq_sum``.
+        """
+        weighted = self.cell_weighting == "effective_molecules"
+        prefix = "weighted_" if weighted else ""
+        cols = ["profile", "gene", "n_cells"]
+        if weighted:
+            cols.extend(["weight_sum", "weight_sq_sum"])
+        cols.extend([prefix + "power_sum", prefix + "null_power_sum"])
+        cols.append("noise_corrected_n_cells")
+        if weighted:
+            cols.extend(["noise_corrected_weight_sum", "noise_corrected_weight_sq_sum"])
+        cols.append(prefix + "noise_corrected_power_sum")
+        return cols
 
     def summaries(self, batch_size):
         """Yield the power sums and cell counts before averaging.
@@ -385,22 +527,28 @@ class ProfileSums:
             One row per observed profile and gene. The ``profile`` column
             is a row index into ``index``.
             The ``n_cells`` column counts cells that contributed a valid spectrum
-            for that gene. The two vectors hold observed and expected power sums.
+            for that gene. Effective-molecule summaries also record the sum of
+            weights and the sum of squared weights. Corrected sums carry their own
+            contributor counts and weights.
         """
+        weighted = self.cell_weighting == "effective_molecules"
 
         def records():
-            for key in sorted(self._sums):
+            for key in sorted(self._observed_null_sums):
                 gene, unit = key
-                n, power = self._sums[key]
-                yield unit, self.names[gene], n, power[0].copy(), power[1].copy()
+                entry = self._observed_null_sums[key]
+                row = [unit, self.names[gene], entry.count]
+                if weighted:
+                    row.extend([entry.weight, entry.weight_sq])
+                row.extend(entry.power.copy())
+                corrected = self._noise_corrected_sums.get(key)
+                row.append(corrected.count if corrected else 0)
+                if weighted:
+                    row.extend((corrected.weight, corrected.weight_sq) if corrected else (0.0, 0.0))
+                row.append(corrected.power.copy() if corrected else np.zeros(self.bins))
+                yield row
 
         rows = records()
-        columns = [
-            "profile",
-            "gene",
-            "n_cells",
-            "power_sum",
-            "null_power_sum",
-        ]
+        columns = self._summary_columns
         while batch := list(islice(rows, batch_size)):
             yield pd.DataFrame(batch, columns=columns)

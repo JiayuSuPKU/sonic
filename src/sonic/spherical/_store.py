@@ -339,8 +339,10 @@ def write_profile_summaries(path, sums):
     """Write the cell counts and scaled power sums to a Parquet file.
 
     Each row identifies a unit, its optional group, and a gene. It contains
-    the contributing cell count (``n_cells``) and both power sums. File metadata records the
-    spectral grid, the origin convention, and the power scaling rule.
+    the contributing cell count and the observed and expected power sums.
+    Noise-corrected power has its own sum and contributor count. File metadata
+    records the spectral grid, origin convention, scaling, cell weighting, and
+    minimum number of contributing cells.
 
     Parameters
     ----------
@@ -364,17 +366,28 @@ def write_profile_summaries(path, sums):
         "dimension": sums.transform.dimension,
         "quadrature_order": sums.transform.quadrature_order,
         "min_label_count": sums.transform.min_label_count,
+        "min_cells": sums.min_cells,
         "origin_kind": sums.origin_kind,
         "keys": sums.keys,
         "scaling": "power / (p * (1-p))**2",
+        "cell_weighting": sums.cell_weighting,
     }
+    power_type = pa.list_(pa.float64(), sums.bins)
+    aggregation_fields = []
+    for name in sums._summary_columns[3:]:
+        if name.endswith("power_sum"):
+            dtype = power_type
+        elif name == "noise_corrected_n_cells":
+            dtype = pa.int64()
+        else:
+            dtype = pa.float64()
+        aggregation_fields.append((name, dtype))
     schema = pa.schema(
         [
             ("unit_labels", pa.struct(list(labels.schema))),
             ("gene", gene_type),
             ("n_cells", pa.int64()),
-            ("power_sum", pa.list_(pa.float64(), sums.bins)),
-            ("null_power_sum", pa.list_(pa.float64(), sums.bins)),
+            *aggregation_fields,
         ],
         metadata={b"sonic.spherical": json.dumps(layout).encode()},
     )

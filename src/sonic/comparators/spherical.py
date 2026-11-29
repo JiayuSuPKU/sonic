@@ -12,9 +12,8 @@ import pandas as pd
 from sonic.comparators import _inference as inf
 from sonic.comparators.binning import _frequency_bin_index
 from sonic.comparators.multisample import (
+    _compare_profile_responses,
     _comparison_frame,
-    compare_glm_masked,
-    compare_two_groups_masked,
 )
 from sonic.utils import (
     _DEFAULT_CHUNK_BUDGET,
@@ -29,9 +28,12 @@ _DEFAULT_FREQ_EDGES = tuple(np.linspace(0.0, 0.25, 9).tolist())
 class ComparatorSpherical:
     """Compare gene localization using 2D polar or 3D spherical power spectra.
 
-    Call ``compute_spectra`` to average cell spectra. Call ``test_diff_freq`` to
-    compare the fitted profiles. For example, group cells by donor and cell
-    type. A paired test can then compare two cell types within each donor.
+    Fit the profiles with :meth:`compute_spectra`. Use :meth:`get_spectra` to
+    retrieve fitted spectra. It returns observed power by default. Set
+    ``representation="excess"`` or ``representation="noise_corrected"`` for a signed estimate.
+
+    Use :meth:`test_diff_freq` to compare profiles. For example, group cells by
+    donor and cell type, then compare two cell types within each donor with a paired test.
 
     Parameters
     ----------
@@ -92,8 +94,10 @@ class ComparatorSpherical:
     spectra_ : numpy.ndarray
         Mean scaled power with axes (profile, gene, bin).
     null_spectra_ : numpy.ndarray
-        Mean expected power with the same axes. The expectation holds molecule
-        positions and gene counts fixed and assigns gene labels at random.
+        Diagnostic baseline for observed power. It gives the mean expected power
+        under random labeling at fixed molecule positions and gene counts.
+    cell_weighting_ : str or None
+        Cell weighting used by the last successful fit. None before fitting.
     cell_counts_ : numpy.ndarray
         Number of cells that contributed a valid spectrum for each profile and gene,
         including counts below ``min_cells``.
@@ -156,6 +160,7 @@ class ComparatorSpherical:
                 raise ValueError("gene_names must be nonempty and unique")
         self.transform = transform
         self.dimension_ = None
+        self.cell_weighting_ = None
         self.gene_names = gene_names
         self._panel = gene_names
         self._records = None
@@ -202,12 +207,13 @@ class ComparatorSpherical:
         unit_key,
         groupby=None,
         min_cells=1,
+        cell_weighting="equal",
         n_jobs=1,
         batch_size=1,
         memory_budget_bytes=_DEFAULT_CHUNK_BUDGET,
         **reader,
     ):
-        """Average scaled cell powers for each gene within each unit and group.
+        r"""Average scaled cell powers for each gene within each unit and group.
 
         Parameters
         ----------
@@ -220,6 +226,10 @@ class ComparatorSpherical:
             for one profile per donor.
         min_cells : int, default 1
             Minimum number of contributing cells for a gene in a profile.
+        cell_weighting : {"equal", "effective_molecules"}, default "equal"
+            Give each eligible cell weight one, or weight it by ``k * (N - k) / N``
+            for gene count ``k`` and total cell depth ``N``. All estimates use this
+            rule for their contributing cells.
         n_jobs : int or {"auto"}, default 1
             Number of workers for transcript input. Use -1 or "auto" to select
             workers from available CPUs and workspace.
@@ -246,9 +256,20 @@ class ComparatorSpherical:
 
         Notes
         -----
-        Let ``p`` be the fraction of a cell's transcripts assigned to the gene.
-        Divide observed and expected power by ``(p * (1 - p))**2`` before taking
-        the mean. Each eligible cell has equal weight.
+        For one gene and bin, let :math:`P_c` be the selected per-cell power
+        from :class:`~sonic.spherical.transform.SphericalTransform` and
+        :math:`p_c` the gene fraction in cell :math:`c`. Divide out the squared
+        abundance factor in each cell. Use the eligible cells :math:`C` to compute
+        the weighted mean.
+
+        .. math::
+
+            \bar P = \frac{1}{\sum_{c\in C}w_c}
+            \sum_{c\in C} w_c\,\frac{P_c}{[p_c(1-p_c)]^2}.
+
+        The weights :math:`w_c` follow ``cell_weighting``. For noise-corrected
+        power, each cell also needs at least two gene molecules and two
+        background molecules.
 
         For each transcript source, account for existing sums, decoding, and
         persistent reader data first. Half of the remainder is for new sums.
@@ -260,14 +281,10 @@ class ComparatorSpherical:
         from sonic.spherical.data import _resolve_spatial_dimension
 
         min_cells = _require_integer(min_cells, "min_cells")
-        budget = _parse_memory_budget(memory_budget_bytes)
+        fit_budget = budget = _parse_memory_budget(memory_budget_bytes)
         if self._sums is not None:
             # Keep a successful fit intact if the new fit fails.
-            previous_fit_bytes = self._sums._storage_bytes(len(self._sums._sums))
-            previous_fit_bytes += sum(
-                a.nbytes
-                for a in (self.spectra_, self.null_spectra_, self.cell_counts_, self.presence_)
-            )
+            previous_fit_bytes = self._sums._storage_bytes() + self._cached_profile_bytes()
             if previous_fit_bytes >= budget:
                 raise MemoryError(
                     f"The existing fit uses an estimated {previous_fit_bytes:,} bytes; "
@@ -297,6 +314,8 @@ class ComparatorSpherical:
             unit_key,
             groupby,
             budget,
+            cell_weighting=cell_weighting,
+            min_cells=min_cells,
         )
         if self._records is None:
             records = spatial_records(self.samples, transform, sums, reader, jobs, batch, budget)
@@ -311,7 +330,7 @@ class ComparatorSpherical:
             sums.collect(records)
         # Reuse the reader and worker workspace for the dense mean profiles.
         sums._budget = budget
-        mean_power, mean_null_power, cell_counts, presence = sums.means(min_cells)
+        observed_power, null_power, cell_counts, presence = sums.means()
         profile_metadata = sums.index.copy()
         edges = transform.band_edges
         intervals = np.column_stack((edges[:-1], edges[1:]))
@@ -320,36 +339,110 @@ class ComparatorSpherical:
             intervals, angular_order=np.arange(transform.max_order + 1)
         )
         self.transform, self.dimension_ = transform, transform.dimension
-        self.spectra_, self.null_spectra_ = mean_power, mean_null_power
+        self.spectra_, self.null_spectra_ = observed_power, null_power
         self.cell_counts_, self.presence_ = cell_counts, presence
-        self._sums, self._min_cells = sums, min_cells
+        self.cell_weighting_ = sums.cell_weighting
+        # Reserve the observed fit while allocating later profile blocks.
+        sums._budget = fit_budget - self._cached_profile_bytes()
+        self._sums = sums
         self.gene_names = sums.names
         self.frequency_bin_intervals_ = intervals
         self.profile_index_, self.bin_index_ = profile_metadata, bin_index
         return self
 
-    def iter_profiles(self):
+    def _cached_profile_bytes(self):
+        arrays = (self.spectra_, self.null_spectra_, self.cell_counts_, self.presence_)
+        return sum(a.nbytes for a in arrays)
+
+    def _profile_capacity(self, representation):
+        if self._sums is None:
+            raise RuntimeError("Call compute_spectra() first")
+        if representation == "observed":
+            return len(self.gene_names)
+        bytes_per_gene = self._sums._mean_bytes_per_gene(representation)
+        available = self._sums._budget - self._sums._storage_bytes()
+        return available // bytes_per_gene
+
+    def _fitted_profiles(self, representation, gene_slice=None):
+        """Return power, expected power, cell counts and support on the same gene axis."""
+        if gene_slice is None and self._profile_capacity(representation) < len(self.gene_names):
+            raise MemoryError(
+                "Full signed spectra exceed memory_budget_bytes. Increase the fit budget "
+                "for testing or use iter_profiles() for retrieval."
+            )
+        if representation == "observed":
+            arrays = (self.spectra_, self.null_spectra_, self.cell_counts_, self.presence_)
+            if gene_slice is None:
+                return arrays
+            return tuple(array[:, gene_slice] for array in arrays)
+        return self._sums.means(representation=representation, gene_slice=gene_slice)
+
+    def get_spectra(self, *, representation="observed"):
+        """Return the fitted power spectrum for each unit, gene and bin.
+
+        Parameters
+        ----------
+        representation : {"observed", "excess", "noise_corrected"}, default "observed"
+            Observed measures how far apart the gene and background mean basis
+            values are. Excess subtracts the expected power under random labeling
+            at fixed counts. Noise correction subtracts the sampling noise of
+            each group mean using that group's own variance. All three use the
+            cell scaling and weights in :meth:`compute_spectra`.
+
+        Returns
+        -------
+        numpy.ndarray
+            Power with axes (profile, gene, bin). Signed estimates can be negative.
+            Entries below the representation's minimum cell support contain NaN.
+            Signed results allocate an output array. Use ``iter_profiles`` to
+            retrieve one block at a time.
+
+        Raises
+        ------
+        ValueError
+            If the representation is unknown.
+        RuntimeError
+            If the comparator has not been fitted.
+        MemoryError
+            If the signed output and fitted data exceed the fit memory budget.
+        """
+        return self._fitted_profiles(representation)[0]
+
+    def iter_profiles(self, *, representation="observed"):
         """Yield fitted profiles in blocks of genes.
+
+        Parameters
+        ----------
+        representation : {"observed", "excess", "noise_corrected"}, default "observed"
+            Power profile to retrieve. See ``get_spectra`` for definitions.
 
         Yields
         ------
         tuple
-            Gene names, mean observed power, mean expected power, cell
-            counts, and presence mask. The power arrays have axes (profile, gene,
-            bin). Counts and mask have axes (profile, gene). Counts include cells
-            in profiles below ``min_cells``. Subtract expected power from observed
-            power to get signed excess power.
+            Gene names, selected power, its random-label expectation, contributor
+            counts and presence mask. The expectation is zero for both signed
+            representations. Counts include contributors below ``min_cells``.
+            Signed profiles use all supported cells, including zero-power profiles.
+
+        Notes
+        -----
+        For signed profiles, the workspace covers the current block and the
+        previous block while the iterator advances. Keeping additional blocks
+        requires caller-owned memory.
         """
-        if self._sums is None:
-            raise RuntimeError("Call compute_spectra() first")
-        for block in inf._iter_feature_blocks(*self.spectra_.shape):
-            yield (
-                self.gene_names[block],
-                self.spectra_[:, block],
-                self.null_spectra_[:, block],
-                self.cell_counts_[:, block],
-                self.presence_[:, block],
+        capacity = self._profile_capacity(representation)
+        if representation != "observed" and capacity < len(self.gene_names):
+            # A for-loop still holds the previous block while requesting the next.
+            capacity //= 2
+        if capacity < 1:
+            raise MemoryError(
+                "Insufficient memory_budget_bytes for signed profile iteration. "
+                "Multiple blocks need room for two signed gene profiles."
             )
+        width = min(capacity, next(inf._iter_feature_blocks(*self.spectra_.shape)).stop)
+        for start in range(0, len(self.gene_names), width):
+            block = slice(start, min(start + width, len(self.gene_names)))
+            yield (self.gene_names[block], *self._fitted_profiles(representation, block))
 
     def iter_summaries(self, *, batch_size=4096):
         """Yield cell counts and power sums before averaging.
@@ -364,8 +457,13 @@ class ComparatorSpherical:
         pandas.DataFrame
             One row per profile and gene with contributing cells. Use ``profile``
             to look up labels in ``profile_index_``. To combine disjoint sets of
-            cells for a gene, add their ``n_cells``, ``power_sum``, and
-            ``null_power_sum`` before dividing by the total cell count.
+            cells fitted with the same settings, sum each column first. For
+            equal weights, divide the power sums by ``n_cells``. For effective
+            molecule weights, divide ``weighted_power_sum`` and
+            ``weighted_null_power_sum`` by ``weight_sum``. The effective
+            number of cells is ``weight_sum**2 / weight_sq_sum``. For corrected
+            profiles use the corresponding ``noise_corrected_n_cells`` or
+            ``noise_corrected_weight_sum`` denominator.
         """
         if self._sums is None:
             raise RuntimeError("Call compute_spectra() first")
@@ -387,7 +485,7 @@ class ComparatorSpherical:
         Notes
         -----
         The writer saves rows in batches. The ``sonic.spherical`` metadata records
-        the grid, angular order, origin convention, and scaling rule.
+        the grid, angular order, origin convention, scaling, cell weighting, and ``min_cells``.
         """
         from sonic.spherical._store import write_profile_summaries
 
@@ -400,7 +498,8 @@ class ComparatorSpherical:
         design,
         *,
         contrast=None,
-        statistic="log_l2",
+        representation="observed",
+        statistic=None,
         null=None,
         n_perm=1000,
         random_state=None,
@@ -427,7 +526,12 @@ class ComparatorSpherical:
             Required for a linear model. Specify one coefficient name, a mapping
             from coefficient names to weights, or a vector in design-column order.
             Include unit blocking terms in the design if a unit has repeated rows.
-        statistic : {'log_l2', 'log_t_cauchy'}, default 'log_l2'
+        representation : {"observed", "excess", "noise_corrected"}, default "observed"
+            Select a fitted estimate. See :meth:`get_spectra` for definitions.
+            Each gene uses the units and cells that support this estimate.
+        statistic : {"log_l2", "log_t_cauchy", "l2", "t_cauchy"}, optional
+            Observed power uses ``log_l2`` (default) or ``log_t_cauchy``.
+            Signed estimates use ``l2`` (default) or ``t_cauchy`` in linear power units.
             L2 measures the weighted root mean square of the bin effects.
             The t-Cauchy test combines two-sided p-values across bins. It uses
             Welch tests for unpaired groups and linear models for other designs.
@@ -447,7 +551,7 @@ class ComparatorSpherical:
             sample assignments.
         normalize_shape : bool, default False
             For DF-norm, divide each gene's mean profile by its total power
-            before taking logs. DF takes logs of the mean power directly.
+            before taking logs. This option requires observed power.
         min_samples_per_group : int, default 2
             Minimum number of units in each binary group, or complete units
             for a paired test. Must be at least two.
@@ -469,7 +573,8 @@ class ComparatorSpherical:
             One row per gene, sorted by decreasing ``Statistic``. ``Feature``
             identifies the gene. ``Estimate_per_bin`` gives the first sorted
             group's mean minus the second group's mean, or the specified contrast.
-            Effects use natural-log power (DF) or natural-log power share (DF-norm).
+            For observed power, effects use log power or log power share (DF-norm).
+            For signed spectra, effects are differences in mean scaled power.
             ``P_value`` tests the gene. ``P_adj`` applies the Benjamini-Hochberg
             adjustment across finite p-values. ``status`` identifies genes with
             limited support, a nonestimable contrast, or an undefined test.
@@ -489,17 +594,18 @@ class ComparatorSpherical:
             If spectra are unavailable.
         ValueError
             If the design, selected rows, or test options are incompatible.
+        MemoryError
+            If the signed profiles for the selected rows and the fitted data exceed the fit memory budget.
 
         Notes
         -----
-        DF and DF-norm use the observed mean powers in ``spectra_``.
-        Unpaired groups and linear models use the shared masked comparison
-        functions. For a paired test, each gene uses the within-unit log
-        differences from units with both profiles.
+        For a paired test, each gene uses within-unit differences on the selected
+        scale from units with both profiles.
         The unit sets the scope of the result. Independent donors support a
         comparison across donors. Blocks from one slide support a comparison
         within that slide.
         """
+        from sonic.comparators import _regression as regression
         from sonic.comparators.base import _validate_design
 
         if self._sums is None:
@@ -512,10 +618,20 @@ class ComparatorSpherical:
         minimum_per_group = _require_integer(min_samples_per_group, "min_samples_per_group", 2)
         minimum_df = _require_integer(min_resid_df, "min_resid_df")
         group_labels, glm_design = _validate_design(aligned_design, len(unit_ids))
-        null = _resolve_spherical_null(statistic, null, covariance)
-        mean_power = self.spectra_[profile_positions]
-        cell_counts = self.cell_counts_[profile_positions]
-        presence = self.presence_[profile_positions]
+        observed = representation == "observed"
+        statistic, null = _resolve_spherical_test(
+            representation, statistic, null, covariance, normalize_shape
+        )
+        if observed:
+            power = self.spectra_[profile_positions]
+            cell_counts = self.cell_counts_[profile_positions]
+            presence = self.presence_[profile_positions]
+        elif isinstance(profile_positions, slice):
+            power, _, cell_counts, presence = self._fitted_profiles(representation)
+        else:
+            power, _, cell_counts, presence = self._sums.means(
+                representation=representation, profile_positions=profile_positions
+            )
         test_options = {
             "gene_names": self.gene_names,
             "statistic": statistic,
@@ -523,10 +639,8 @@ class ComparatorSpherical:
             "freq_weights": freq_weights,
             "normalize_shape": normalize_shape,
             "integration_tol": integration_tol,
-            # Keep gene rows even if no gene qualifies for the L2 test.
             "allow_empty": True,
         }
-        # An explicit contrast selects the linear model, even for two group labels.
         if group_labels is None or contrast is not None:
             if paired or contrast is None:
                 raise ValueError(
@@ -534,16 +648,14 @@ class ComparatorSpherical:
                 )
             if null == "permutation":
                 raise ValueError("Unit permutations require a binary design")
+            matrix, columns = regression._build_design_matrix(glm_design, len(unit_ids))
+            vector = regression._resolve_contrast(contrast, columns)
+            if not unit_ids.is_unique:
+                _check_unit_blocks(unit_ids, regression._decompose_glm_design(matrix, vector))
             result = _compare_unit_glm(
-                mean_power,
-                cell_counts,
-                presence,
-                unit_ids,
-                glm_design,
-                contrast,
-                minimum_df,
-                test_options,
+                power, cell_counts, presence, matrix, vector, minimum_df, test_options
             )
+            result.attrs.update(design_columns=list(columns), contrast_vector=vector.tolist())
         else:
             if null == "permutation":
                 n_perm = _require_integer(n_perm, "n_perm")
@@ -551,14 +663,8 @@ class ComparatorSpherical:
                     max_exact_permutations, "max_exact_permutations", 0
                 )
                 random_state = int(np.random.SeedSequence(random_state).entropy)
-            permutation_options = {
-                "n_perm": n_perm,
-                "max_exact_permutations": max_exact_permutations,
-                "random_state": random_state,
-            }
-            # Paired tests match the two profiles by unit and use complete pairs for each gene.
             result = _compare_unit_groups(
-                mean_power,
+                power,
                 cell_counts,
                 presence,
                 unit_ids,
@@ -567,8 +673,13 @@ class ComparatorSpherical:
                 minimum_per_group,
                 minimum_df,
                 test_options,
-                permutation_options,
+                permutation_options={
+                    "n_perm": n_perm,
+                    "max_exact_permutations": max_exact_permutations,
+                    "random_state": random_state,
+                },
             )
+
             if null == "permutation":
                 result.attrs["random_state"] = random_state
         result.attrs.update(
@@ -580,34 +691,42 @@ class ComparatorSpherical:
             unit_key=unit_key,
             groupby=self._sums.keys[1] if len(self._sums.keys) > 1 else None,
             paired=paired,
-            aggregation="scaled_linear_power_then_log",
+            aggregation="scaled_linear_power_then_log" if observed else "scaled_linear_power",
+            representation=representation,
+            cell_weighting=self.cell_weighting_,
             bh_scope="finite genes in this contrast",
-            min_cells=self._min_cells,
+            min_cells=self._sums.min_cells,
             bins=self.bin_index_.to_dict("records"),
         )
         return result
 
 
-def _resolve_spherical_null(statistic, null, covariance):
-    """Select the null method and check that the spherical test supports it."""
+def _resolve_spherical_test(representation, statistic, null, covariance, normalize_shape):
+    """Match the statistic and its calibration to the profile scale."""
     from sonic.comparators.multisample import (
         _resolve_profile_null,
-        _validate_log_t_cauchy_options,
+        _validate_t_cauchy_options,
     )
 
+    observed = representation == "observed"
+    statistics = ("log_l2", "log_t_cauchy") if observed else ("l2", "t_cauchy")
+    if statistic is None:
+        statistic = statistics[0]
+    if statistic not in statistics:
+        raise ValueError(f"representation={representation!r} requires statistic in {statistics}.")
+    if normalize_shape and not observed:
+        raise ValueError("normalize_shape=True requires observed power.")
     null = _resolve_profile_null(null, statistic, covariance)
-    if statistic == "log_t_cauchy":
-        _validate_log_t_cauchy_options(null, covariance)
-    elif statistic == "log_l2":
+    if statistic in ("t_cauchy", "log_t_cauchy"):
+        _validate_t_cauchy_options(null, covariance, statistic)
+    else:
         inf._resolve_covariance(covariance, statistic=statistic, null=null)
         if null not in ("plugin", "rotation", "permutation") or covariance not in (
             None,
             "per_gene",
         ):
             raise ValueError("Spherical L2 supports rotation, per-gene plug-in or unit permutation")
-    else:
-        raise ValueError("statistic must be log_l2 or log_t_cauchy")
-    return null
+    return statistic, null
 
 
 def _align_profile_design(profile_ids, design):
@@ -630,31 +749,34 @@ def _align_profile_design(profile_ids, design):
     return profile_positions, design.loc[profile_ids[profile_positions]]
 
 
-def _paired_differences(mean_power, paired_rows, eligible_pairs, normalize):
-    """Subtract log profiles within eligible pairs, one gene block at a time."""
+def _paired_differences(mean_power, paired_rows, eligible_pairs, normalize, log_transform):
+    """Subtract transformed profiles within eligible pairs, one gene block at a time."""
     group_a_rows, group_b_rows = paired_rows
     shape = (*eligible_pairs.shape, mean_power.shape[-1])
     if not eligible_pairs.any():
         return np.broadcast_to(np.nan, shape)
-    log_differences = np.full(shape, np.nan)
+    differences = np.full(shape, np.nan)
     # An intercept fits the pair mean. The shared DF-norm code then checks nearly tied shares.
     pair_mean_fit = (np.ones((2, 1)), np.full((1, 2), 0.5))
-    for block in inf._iter_feature_blocks(*log_differences.shape):
+    for block in inf._iter_feature_blocks(*differences.shape):
         pairs, offsets = np.nonzero(eligible_pairs[:, block])
         if not len(pairs):
             continue
         genes = block.start + offsets
         rows = np.stack((group_a_rows[pairs], group_b_rows[pairs]))
         left, right = inf._prepare_profile_block(
-            mean_power[rows, genes], normalize, design_fit=pair_mean_fit
+            mean_power[rows, genes],
+            normalize,
+            log_transform=log_transform,
+            design_fit=pair_mean_fit,
         )
-        log_differences[pairs, genes] = left - right
-    return log_differences
+        differences[pairs, genes] = left - right
+    return differences
 
 
-def _paired_permutations(log_differences, pair_presence, weights, n_perm, limit, seed):
-    """Test paired log differences by flipping the signs of complete pairs per gene."""
-    _, n_genes, n_bins = log_differences.shape
+def _paired_permutations(differences, pair_presence, weights, n_perm, limit, seed):
+    """Test paired differences by flipping the signs of complete pairs per gene."""
+    _, n_genes, n_bins = differences.shape
     weights = inf._resolve_freq_weights(weights, n_bins)
     statistics, p_values = np.full(n_genes, np.nan), np.full(n_genes, np.nan)
     effects = np.full((n_genes, n_bins), np.nan)
@@ -666,7 +788,7 @@ def _paired_permutations(log_differences, pair_presence, weights, n_perm, limit,
         exact = n_pairs < limit.bit_length() and 2**n_pairs <= limit
         for block in inf._iter_feature_blocks(n_pairs, len(genes), n_bins):
             block_genes = genes[block]
-            block_differences = log_differences[pair_rows[:, None], block_genes]
+            block_differences = differences[pair_rows[:, None], block_genes]
             effects[block_genes] = block_differences.mean(axis=0)
             observed = np.sqrt(np.sum(weights * effects[block_genes] ** 2, axis=-1))
             # Bound rounding in the sign averages and weighted norms at this gene's scale.
@@ -730,22 +852,16 @@ def _check_unit_blocks(unit_ids, fit):
 
 
 def _compare_unit_glm(
-    mean_power, cell_counts, presence, unit_ids, design, contrast, minimum_df, test_options
+    mean_power, cell_counts, presence, design_matrix, contrast_vector, minimum_df, test_options
 ):
-    """Check donor blocks, then use the same masked GLM as the flat comparator."""
+    """Fit the unit contrast with the shared masked GLM."""
     from sonic.comparators import _regression as regression
 
-    design_matrix, design_columns = regression._build_design_matrix(design, len(unit_ids))
-    contrast_vector = regression._resolve_contrast(contrast, design_columns)
-    if not unit_ids.is_unique:
-        fit = regression._decompose_glm_design(design_matrix, contrast_vector)
-        _check_unit_blocks(unit_ids, fit)
-
-    frame = compare_glm_masked(
+    frame = _compare_profile_responses(
         mean_power,
-        design_matrix,
-        contrast_vector,
-        presence,
+        design=design_matrix,
+        contrast=contrast_vector,
+        presence=presence,
         min_resid_df=minimum_df,
         **test_options,
     )
@@ -770,9 +886,6 @@ def _compare_unit_glm(
             ).estimable
         ):
             frame.loc[unsupported_rows[gene_offsets], "status"] = "nonestimable"
-    frame.attrs.update(
-        design_columns=list(design_columns), contrast_vector=contrast_vector.tolist()
-    )
     return frame
 
 
@@ -837,14 +950,15 @@ def _compare_unit_groups(
         complete_pairs = presence[group_a_rows] & presence[group_b_rows]
         n_pairs = complete_pairs.sum(0)
         eligible_pairs = complete_pairs & (n_pairs >= minimum)
-        log_differences = _paired_differences(
+        differences = _paired_differences(
             mean_power,
             (group_a_rows, group_b_rows),
             eligible_pairs,
             test_options["normalize_shape"],
+            test_options["statistic"].startswith("log_"),
         )
         frame = _compare_pairs(
-            log_differences,
+            differences,
             eligible_pairs,
             minimum_df,
             test_options,
@@ -860,10 +974,10 @@ def _compare_unit_groups(
             raise ValueError("Repeated units require paired=True or an explicit blocked GLM design")
         if np.bincount(group_codes).min() < minimum:
             raise ValueError("Too few independent units in one group")
-        frame = compare_two_groups_masked(
+        frame = _compare_profile_responses(
             mean_power,
-            group_labels,
-            presence,
+            groups=group_codes,
+            presence=presence,
             min_samples_per_group=minimum,
             **test_options,
             **permutation_options,
@@ -879,8 +993,8 @@ def _compare_unit_groups(
     return frame
 
 
-def _compare_pairs(log_differences, pair_presence, minimum_df, test_options, permutation_options):
-    """Test whether the mean within-unit log difference is zero for each gene.
+def _compare_pairs(differences, pair_presence, minimum_df, test_options, permutation_options):
+    """Test whether the mean within-unit difference is zero for each gene.
 
     For a permutation test, flip the sign of each pair's difference across all
     its bins together. For L2 or t-Cauchy inference without permutations, fit
@@ -888,8 +1002,8 @@ def _compare_pairs(log_differences, pair_presence, minimum_df, test_options, per
 
     Parameters
     ----------
-    log_differences : numpy.ndarray
-        Log power in A minus log power in B, with axes (pair, gene, bin).
+    differences : numpy.ndarray
+        Transformed power in A minus transformed power in B, with axes (pair, gene, bin).
         For DF-norm, the input uses log power shares.
     pair_presence : numpy.ndarray of bool
         Mask with axes (pair, gene). True for complete pairs of genes that
@@ -905,16 +1019,14 @@ def _compare_pairs(log_differences, pair_presence, minimum_df, test_options, per
     -------
     pandas.DataFrame
         One row per gene with its test statistic, p-value, BH-adjusted p-value,
-        and mean log difference in each bin.
+        and mean difference in each bin.
     """
-    from sonic.comparators.multisample import _run_t_cauchy_test
-
     null = test_options["null"]
     weights = test_options["freq_weights"]
     gene_names = test_options["gene_names"]
     if null == "permutation":
         observed, p_values, extra = _paired_permutations(
-            log_differences,
+            differences,
             pair_presence,
             weights,
             permutation_options["n_perm"],
@@ -923,26 +1035,17 @@ def _compare_pairs(log_differences, pair_presence, minimum_df, test_options, per
         )
         return _comparison_frame(len(gene_names), gene_names, observed, p_values, extra=extra)
 
-    # The within-unit differences are already in log units and can be negative.
-    model_options = {
-        "design": np.ones((len(log_differences), 1)),
-        "contrast": np.ones(1),
-        "presence": pair_presence,
-        "log_transform": False,
-        "freq_weights": weights,
-        "min_resid_df": minimum_df,
-    }
-    if test_options["statistic"] == "log_t_cauchy":
-        observed, p_values, extra = _run_t_cauchy_test(log_differences, **model_options)
-        metadata = {"per_bin_test": "ols"}
-    else:
-        observed, p_values, extra, metadata = inf._run_l2_test(
-            log_differences,
-            **model_options,
-            null=null,
-            allow_empty=True,
-            integration_tol=test_options["integration_tol"],
-        )
-    return _comparison_frame(
-        len(gene_names), gene_names, observed, p_values, extra=extra, attrs=metadata
+    # Pair differences are already on the test scale.
+    return _compare_profile_responses(
+        differences,
+        gene_names,
+        test_options["statistic"].removeprefix("log_"),
+        null,
+        design=np.ones((len(differences), 1)),
+        contrast=np.ones(1),
+        presence=pair_presence,
+        freq_weights=weights,
+        min_resid_df=minimum_df,
+        allow_empty=True,
+        integration_tol=test_options["integration_tol"],
     )

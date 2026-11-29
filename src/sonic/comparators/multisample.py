@@ -156,7 +156,7 @@ def _compare_two_group_profiles(  # noqa: C901 — input validation and statisti
             f"Unknown statistic '{statistic}'. Options: {list(_AVAILABLE_STATISTICS)}."
         )
     if statistic == "log_t_cauchy":
-        _validate_log_t_cauchy_options(null, covariance)
+        _validate_t_cauchy_options(null, covariance, statistic)
     else:
         _l2._resolve_covariance(covariance, statistic=statistic, null=null)
     spectra = np.asarray(spectra)
@@ -182,50 +182,81 @@ def _compare_two_group_profiles(  # noqa: C901 — input validation and statisti
         if presence.shape != spectra.shape[:2]:
             raise ValueError("presence must have shape (n_samples, n_genes).")
 
-    if statistic == "log_t_cauchy":
-        observed, pvals, extra = _run_t_cauchy_test(
-            spectra,
-            groups=groups,
-            presence=presence,
-            normalize_shape=normalize_shape,
-            freq_weights=freq_weights,
-            min_samples_per_group=min_samples_per_group,
-        )
-        metadata = {"null": "analytic", "statistic": statistic, "per_bin_test": "welch"}
-    else:
-        observed, pvals, extra, metadata = _l2._run_l2_test(
-            spectra,
-            groups=groups,
-            presence=presence,
-            null=null,
-            covariance=covariance,
-            freq_weights=freq_weights,
-            normalize_shape=normalize_shape,
-            min_samples_per_group=min_samples_per_group,
-            n_perm=n_perm,
-            max_exact_permutations=max_exact_permutations,
-            integration_tol=integration_tol,
-            random_state=random_state,
-            allow_empty=allow_empty,
-        )
-    result = _comparison_frame(
-        spectra.shape[1], gene_names, observed, pvals, extra=extra, attrs=metadata
+    return _compare_profile_responses(
+        spectra,
+        gene_names,
+        statistic,
+        null,
+        groups=groups,
+        presence=presence,
+        normalize_shape=normalize_shape,
+        freq_weights=freq_weights,
+        min_samples_per_group=min_samples_per_group,
+        covariance=covariance,
+        n_perm=n_perm,
+        max_exact_permutations=max_exact_permutations,
+        integration_tol=integration_tol,
+        random_state=random_state,
+        allow_empty=allow_empty,
     )
-    if presence is not None and (statistic != "log_l2" or null == "permutation"):
+
+
+def _compare_profile_responses(
+    spectra,
+    gene_names,
+    statistic,
+    null,
+    *,
+    groups=None,
+    design=None,
+    contrast=None,
+    presence=None,
+    normalize_shape=False,
+    freq_weights=None,
+    min_samples_per_group=2,
+    min_resid_df=1,
+    **l2_options,
+):
+    """Fit validated log-power or signed linear profiles with the shared DF engines."""
+    binwise = statistic in ("log_t_cauchy", "t_cauchy")
+    fit = {
+        "groups": groups,
+        "design": design,
+        "contrast": contrast,
+        "presence": presence,
+        "normalize_shape": normalize_shape,
+        "log_transform": statistic.startswith("log_"),
+        "freq_weights": freq_weights,
+        "min_samples_per_group": min_samples_per_group,
+        "min_resid_df": min_resid_df,
+    }
+    if binwise:
+        observed, pvals, extra = _run_t_cauchy_test(spectra, **fit)
+        metadata = {
+            "null": null,
+            "statistic": statistic,
+            "per_bin_test": "welch" if groups is not None else "ols",
+        }
+    else:
+        observed, pvals, extra, metadata = _l2._run_l2_test(spectra, null=null, **fit, **l2_options)
+    result = _comparison_frame(
+        len(observed), gene_names, observed, pvals, extra=extra, attrs=metadata
+    )
+    if groups is not None and presence is not None and (binwise or null == "permutation"):
         # Keep the historical masked permutation/Welch column order.
         columns = ["Feature", "n_obs_A", "n_obs_B", "Statistic", "P_value", "Estimate_per_bin"]
-        if statistic != "log_l2":
+        if binwise:
             columns.extend(["T_per_bin", "P_value_per_bin", "Best_bin"])
         result = result[[*columns, "P_adj"]]
     return result
 
 
-def _validate_log_t_cauchy_options(null, covariance):
-    """Log t-Cauchy uses analytic binwise tests without cross-bin covariance."""
+def _validate_t_cauchy_options(null, covariance, statistic):
+    """Both t-Cauchy scales use analytic binwise tests without cross-bin covariance."""
     if null != "analytic":
-        raise ValueError("statistic='log_t_cauchy' requires null='analytic'.")
+        raise ValueError(f"statistic={statistic!r} requires null='analytic'.")
     if covariance is not None:
-        raise ValueError("statistic='log_t_cauchy' requires covariance=None.")
+        raise ValueError(f"statistic={statistic!r} requires covariance=None.")
 
 
 def _run_t_cauchy_test(  # noqa: C901 — binary/GLM eligibility and masked fits
@@ -727,30 +758,20 @@ def compare_glm(
     """
     null = _resolve_profile_null(null, statistic, covariance)
     if statistic == "log_t_cauchy":
-        _validate_log_t_cauchy_options(null, covariance)
-        observed, pvals, extra = _run_t_cauchy_test(
-            spectra,
-            design=design,
-            contrast=contrast,
-            normalize_shape=normalize_shape,
-            freq_weights=freq_weights,
-        )
-        metadata = {"null": "analytic", "statistic": statistic, "per_bin_test": "ols"}
-    elif statistic == "log_l2":
-        observed, pvals, extra, metadata = _l2._run_l2_test(
-            spectra,
-            design=design,
-            contrast=contrast,
-            null=null,
-            covariance=covariance,
-            freq_weights=freq_weights,
-            normalize_shape=normalize_shape,
-            integration_tol=integration_tol,
-        )
-    else:
+        _validate_t_cauchy_options(null, covariance, statistic)
+    elif statistic != "log_l2":
         raise ValueError("GLM statistic must be 'log_l2' or 'log_t_cauchy'.")
-    return _comparison_frame(
-        len(observed), gene_names, observed, pvals, extra=extra, attrs=metadata
+    return _compare_profile_responses(
+        spectra,
+        gene_names,
+        statistic,
+        null,
+        design=design,
+        contrast=contrast,
+        normalize_shape=normalize_shape,
+        freq_weights=freq_weights,
+        covariance=covariance,
+        integration_tol=integration_tol,
     )
 
 
@@ -856,35 +877,23 @@ def compare_glm_masked(
     """
     null = _resolve_profile_null(null, statistic, covariance)
     if statistic == "log_t_cauchy":
-        _validate_log_t_cauchy_options(null, covariance)
-        observed, pvals, extra = _run_t_cauchy_test(
-            spectra,
-            design=design,
-            contrast=contrast,
-            presence=presence,
-            min_resid_df=min_resid_df,
-            normalize_shape=normalize_shape,
-            freq_weights=freq_weights,
-        )
-        metadata = {"null": "analytic", "statistic": statistic, "per_bin_test": "ols"}
-    elif statistic == "log_l2":
-        observed, pvals, extra, metadata = _l2._run_l2_test(
-            spectra,
-            design=design,
-            contrast=contrast,
-            presence=presence,
-            null=null,
-            covariance=covariance,
-            freq_weights=freq_weights,
-            normalize_shape=normalize_shape,
-            integration_tol=integration_tol,
-            allow_empty=allow_empty,
-            min_resid_df=min_resid_df,
-        )
-    else:
+        _validate_t_cauchy_options(null, covariance, statistic)
+    elif statistic != "log_l2":
         raise ValueError("GLM statistic must be 'log_l2' or 'log_t_cauchy'.")
-    return _comparison_frame(
-        len(observed), gene_names, observed, pvals, extra=extra, attrs=metadata
+    return _compare_profile_responses(
+        spectra,
+        gene_names,
+        statistic,
+        null,
+        design=design,
+        contrast=contrast,
+        normalize_shape=normalize_shape,
+        freq_weights=freq_weights,
+        covariance=covariance,
+        integration_tol=integration_tol,
+        presence=presence,
+        min_resid_df=min_resid_df,
+        allow_empty=allow_empty,
     )
 
 
